@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import release_check as rc
+import test_release_workflow as flows
 
 ROOT = Path(rc.__file__).parent
 
@@ -32,18 +33,13 @@ class ReadmeQuickstartTests(unittest.TestCase):
         demo, steps = self.quickstart_blocks()[2:4]
         with tempfile.TemporaryDirectory() as tempdir:
             home = Path(tempdir)
+            self.root = home
+            self.enterContext(flows.WorkflowTests.fake_scanners(self))
             tools = home / "bin"
             tools.mkdir()
             shim = tools / "coldrelease"
             shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{rc.__file__}" "$@"\n')
             shim.chmod(0o755)
-            scanner = tools / "gitleaks"
-            scanner.write_text('#!' + sys.executable + '\nimport pathlib, sys\nargs = sys.argv[1:]\n'
-                               'if args == ["version"]:\n print("8.24.0"); sys.exit(0)\n'
-                               'if args == ["git", "--help"]:\n print("--config --gitleaks-ignore-path --ignore-gitleaks-allow '
-                               '--redact --no-banner --exit-code --report-format --report-path --log-opts"); sys.exit(0)\n'
-                               'pathlib.Path(args[args.index("--report-path") + 1]).write_text("[]")\n')
-            scanner.chmod(0o755)
             clone = home / "clone"
             clone.mkdir()
             shutil.copyfile(ROOT / "LICENSE", clone / "LICENSE")

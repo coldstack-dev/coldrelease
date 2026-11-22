@@ -23,8 +23,8 @@ The workflow:
 runs the steps in order and stops when one needs a decision or does not pass. Read
 [Honest limitations](#honest-limitations) before you rely on a PASS.
 
-Requires Python 3.11+ with its `venv` module, Git, and gitleaks or trufflehog:
-`approve` needs a secret scanner PASS on the export. Uses only the Python
+Requires Python 3.11+ with its `venv` module and Git. The release workflow also
+needs the external scanners listed by `plan`. The engine uses only the Python
 standard library.
 
 ## Quickstart
@@ -46,16 +46,16 @@ into a virtual environment:
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
-coldrelease --version
+coldrelease --build-info
 coldrelease --help
 ```
 
 ### Try the release workflow on a demo
 
-Stay in the clone with the virtual environment active. This creates a small demo
-repository, a demo denylist kept outside it, and a local bare repository to
-publish to. Nothing leaves the machine. It also names the demo denylist as this
-machine's reference denylist, unless `~/.coldlocker/release-denylist.sha256` already exists.
+Start in the clone with the virtual environment active and Gitleaks, TruffleHog,
+and Bandit on your `PATH`. The demo uses an external denylist and a local bare
+repository. If `~/.coldlocker/release-denylist.sha256` is absent, the demo sets
+it to the demo denylist's hash.
 
 ```sh
 mkdir -p ~/coldrelease-demo/.github/ISSUE_TEMPLATE ~/coldrelease-demo/tests ~/demo-private
@@ -70,17 +70,17 @@ printf '{"quickstart": [{"file": "README.md", "line": 3, "argv": ["python", "-m"
 git init -q -b main
 git add .
 git -c user.name='Demo contributors' -c user.email=demo commit -qm 'Initial demo'
-printf '["my-codename", "My Name"]\n' > ~/demo-private/terms.json
+printf '["internal-project", "Example Contact"]\n' > ~/demo-private/terms.json
 test -e ~/.coldlocker/release-denylist.sha256 || { mkdir -p ~/.coldlocker && sha256sum ~/demo-private/terms.json | cut -c1-64 > ~/.coldlocker/release-denylist.sha256; }
 git init -q --bare ~/coldrelease-demo-public.git
 ```
 
-Then run the workflow: preflight, plan with gitleaks, export with verification,
+Then run the workflow: preflight, plan, export with verification,
 approve, and the guarded push and publish that `status` prints.
 
 ```sh
 coldrelease preflight ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json
-coldrelease plan ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --scanner gitleaks
+coldrelease plan ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json
 coldrelease export ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --verify
 coldrelease approve ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --verify --target ~/coldrelease-demo-public.git --ref refs/heads/main
 eval "$(coldrelease status ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json | sed -n 's/^next: //p')"
@@ -112,7 +112,7 @@ Print the required files, accepted README headings and manifest shape without a 
 coldrelease --requirements
 ```
 
-Then run the same steps with your repository's path, a new run name, your own
+Then run the same steps with your repository's path, a new run ID, your own
 denylist and your real target URL. The denylist lists the private names, codenames
 and hosts that must never be published; keep it outside the repository. Only the
 owner says yes or no to a public push, with `"public_push"` in
@@ -122,7 +122,7 @@ scanners, [`status`](docs/coldrelease-workflow.md#see-where-a-run-is) and the
 one-command `ship`.
 
 When a step FAILs, stderr names each finding and its fix. If you review a finding
-and it is safe to publish, such as your own name in LICENSE, add an exact approval
+and it is safe to publish, such as your copyright attribution in LICENSE, add an exact approval
 to `release-check.json` (see [Approving findings](#approving-findings)) and rerun.
 Secrets cannot be approved.
 
@@ -150,7 +150,7 @@ python3 -m unittest discover -s tests -q
 
 Alternatively run `python3 release_check.py` directly without installing it.
 `COLDRELEASE_DENYLIST` and `COLDRELEASE_REPORTS` supply the two path defaults.
-The old `RELEASE_CHECK_DENYLIST` and `RELEASE_CHECK_REPORTS` still work when the new name is unset, with a one-line deprecation notice.
+The old `RELEASE_CHECK_DENYLIST` and `RELEASE_CHECK_REPORTS` still work when its replacement is unset, with a one-line deprecation notice.
 With no report override, reports go to `~/.local/state/coldrelease`; an existing `~/.local/state/release-check` is left in place.
 
 The denylist is mandatory, read only at runtime and never copied to an export.
@@ -178,7 +178,7 @@ Substrings within a longer component are reviewable. Combining marks, invisible
 format characters or decoding replacements beside a hit stay blocking because
 their boundaries are uncertain. All-uppercase or all-lowercase
 letter runs have no case transitions. Thus synthetic term `cat` blocks in `cat`,
-`cat's`, `cat_file`, `cat-file`, `cat.txt`, `/cat/`, an email name `cat`, `catFood`
+`cat's`, `cat_file`, `cat-file`, `cat.txt`, `/cat/`, an email local part `cat`, `catFood`
 and `HTTPcat`, but is reviewable in `cats`, `wildcat`, `scatter` and `SCATTER`.
 Terms containing any nonletter keep their existing substring rule, including the
 existing ASCII-alphanumeric boundaries for alphanumeric aliases of at most three
@@ -210,7 +210,7 @@ different commit cannot satisfy the guard. The destination must hold no ref
 other than the published branch and known GitHub-managed PR refs on explicit github.com HTTPS or Git SSH targets
 `refs/pull/<positive-number>/head` and `refs/pull/<positive-number>/merge`.
 These PR refs are explicitly accepted by policy, even at a different commit;
-the gate does not scan their history. A lightweight `refs/tags/*` tag at the published commit or one of its ancestors, such as a GitHub release tag from this or an earlier release, is also accepted and listed in `published_target.tags`, unless its name holds a private term. Any other branch, tag (including an annotated tag) or ref returns FAIL with exit 1 and `published-extra-refs`,
+the gate does not scan their history. A lightweight `refs/tags/*` tag at the published commit or one of its ancestors, such as a GitHub release tag from this or an earlier release, is also accepted and listed in `published_target.tags`, unless its ref contains a private term. Any other branch, tag (including an annotated tag) or ref returns FAIL with exit 1 and `published-extra-refs`,
 because it can make unexported history public. An advertised `HEAD` must point at
 the published branch's commit; a detached `HEAD` at any other commit, which a
 plain clone would check out, returns the same FAIL. Supply the same reviewed external
@@ -275,7 +275,7 @@ their results do not establish that the candidate is the latest published export
   `.docker/config.json` auth entries, Kubernetes `kind: Secret` with
   `data`/`stringData`, and literal values for secret-named keys in GitHub Actions
   `env:`/`with:`, Dockerfile `ENV`/`ARG` and compose `environment:` all fail.
-  `${{ secrets.NAME }}` and `${VAR}` references pass. `runs-on: self-hosted`
+  `${{ secrets.TOKEN }}` and `${VAR}` references pass. `runs-on: self-hosted`
   gives `manual-review`; approve it by exact scope, kind, path and fingerprint.
 - Standard MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause or ISC root license wording,
   one licence across all root license files, and metadata consistency; dependency metadata and
@@ -287,11 +287,11 @@ their results do not establish that the candidate is the latest published export
   quickstart, test, lint and type commands. Configured Ruff/mypy checks must be listed.
 
 Pass known-private repositories with repeated `--private-repo` flags. Each takes
-`owner/name` (or `group/sub/project`) or a clone URL on any host, such as
-`https://gitlab.com/group/sub/project.git` or `git@HOST:owner/name.git`.
+`owner/repo` (or `group/sub/project`) or a clone URL on any host, such as
+`https://gitlab.com/group/sub/project.git` or `git@HOST:owner/repo.git`.
 The host is dropped, so the HTTPS, SSH and bare path forms all match.
-Each one also blocks its bare repository name as a whole word, so `o/name` and a
-lone `name` are caught too.
+Each one also blocks its bare repository identifier as a whole word, so `o/project` and a
+lone `project` are caught too.
 The tool never calls a hosting API to infer visibility. Supply this list separately
 from the repository; public and private URLs look the same without that evidence.
 
@@ -366,7 +366,7 @@ or `node_modules` anywhere in the tree or tracked paths. Recognized lockfiles ar
 `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`
 and `bun.lockb`. Invalid or oversized metadata and symlinked manifests remain for
 manual review. A present `license` must be a string equal to the detected licence
-identifier; discrepancies produce `license-metadata-mismatch`. Nested findings name
+identifier; discrepancies produce `license-metadata-mismatch`. Nested findings identify
 the manifest's relative path. Other ecosystem filenames keep requiring manual review.
 
 Source distributions with dependencies can instead use exact source review.
@@ -405,7 +405,7 @@ their unknown or restrictive state and require exact source review.
 Version, integrity and document digest must match. Missing Bun license labels
 require this evidence; missing or stale evidence stays incomplete. The checker
 uses its existing complete-text license recognition and preserves restrictive or
-unknown assertions. No package-name allowlist establishes a license.
+unknown assertions. No list of package identifiers establishes a license.
 
 All supported source inventories still require explicit human approval of the
 `npm-source-declarations-review` or `bun-source-declarations-review` finding.
@@ -443,6 +443,12 @@ asks for one decision each: `a` approve with a reason, `e` exclude the file from
 the export, `f` fix it in the source, or `s` skip. Decisions go into the run's
 `triage.json`; the next `check` applies them. Approvals bind to the file's current
 bytes, and approve or exclude needs a source file path.
+
+To prepare candidate changes during review, pass the same denylist and policy
+as preflight or export. Review offers to drop eligible files, replace eligible
+text findings with `[redacted]`, and generate a blank `.env.example` from root
+environment keys. Confirm protected changes separately. Run `sanitize` to
+apply the queued changes and see what changed.
 
 To approve by hand instead, copy the exact `scope`, `kind`, `path` and `fingerprint` from a finding. Add a
 human-readable `reason` for denylist approvals. This supports verified public data,
@@ -500,8 +506,8 @@ unknown and blocking; digest evidence cannot resolve them.
 A permissive SPDX header cannot hide a separate GPL grant.
 
 Existing `dependency_licenses` entries remain supported: normalized installed package
-name keys with exact `version`, `spdx` expression and full `sha256` of an installed
-license file. Existing lowercase-name keys also work. This evidence clarifies ambiguous
+identifiers as keys with exact `version`, `spdx` expression and full `sha256` of an installed
+license file. Existing lowercase identifiers also work. This evidence clarifies ambiguous
 metadata but cannot erase a detected strong-copyleft or proprietary license.
 This includes indications in malformed expressions, classifiers and SPDX headers.
 Only a plain license document can supply the digest; NOTICE, code and markup do
@@ -525,7 +531,7 @@ array used above, with a nonempty `reason`:
 ```
 
 Copy the four identifying fields from the report; the example fingerprint is a
-placeholder. The fingerprint binds package name, exact version, metadata and all
+placeholder. The fingerprint binds the package identifier, exact version, metadata and all
 installed license-file hashes/paths, plus any supplied `dependency_licenses` entry.
 Changed versions, files or supplied license evidence invalidate the review.
 Reviewed findings remain visible with `reviewed: true` and do not count as blockers.
@@ -538,7 +544,7 @@ findings cannot be waived by license evidence or approvals.
 SPDX size/depth limits also apply to shipped declarations and digest evidence.
 Missing file inventories, missing recorded/declared licence files, unrecorded
 licence files in installed metadata, malformed headers and ambiguous package
-identities also block coverage. Duplicate JSON keys and conflicting package-name
+identities also block coverage. Duplicate JSON keys and conflicting package-identifier
 aliases cannot discard earlier gate assertions. Corrupt metadata stays a coverage
 failure even beside accepted licence or review evidence.
 All recognized root licence files are checked in full, including wording before
@@ -581,20 +587,25 @@ matched content, credentials or denylist terms are included. Quickstart/check
 command output is represented only by fingerprints; the bounded, redacted venv
 diagnostic tail is included when venv creation fails. The summary
 prints only a relative report locator; without `--reports`, stderr also names the
-absolute `report.json` path. Exit codes: 0 = PASS, 1 = FAIL, 2 = INCOMPLETE.
+absolute `report.json` path. Pass `--json` to receive one object on stdout with
+`schema_version: 1`, including on errors. Diagnostics and interactive prompts
+go to stderr. Exit code 0 means success, 1 means findings or a refusal, and 2
+means an incomplete run or error.
 Each report has a `coverage` block, also rendered in `report.md`: every check
 category with its status (`checked`, `incomplete`, `failed`, `not run`,
-`not supported` or `manual review`; application security is `not run` and OCR is `not supported`; on
-`export` the external scanners, and application security when bandit is selected, are `run after this report`, with outcomes in
-`scanners.json`), the scanned files an export leaves out by rule (`default`,
+`not supported`, or `manual review`), the scanned files an export leaves out by rule (`default`,
 `manifest`, `allowlist`; untracked gitignored files are never scanned or exported
 and are not listed, but tracked files are scanned and exported even when they match
 `.gitignore`), media still pending review, the Git refs whose history was scanned
 (local refs, plus `HEAD` and `reflogs`), and a residual-risk statement. Secrets and
 personal data are `incomplete` while any coverage finding is unresolved.
+The export records external scanner outcomes in `scanners.json`. Bandit findings
+with high severity and high confidence and Opengrep ERROR findings block approval
+until you fix them or review the exact finding as a false positive.
+Outside the workflow export, application security is `not run`. OCR is `not supported`.
 With an export, the exit code follows the export outcome; the original repository
 can still have history findings.
-A failed run prints a JSON error on stderr naming its cause: an `error` code and, for
+A failed gate without `--json` normally prints a JSON error on stderr. It gives an `error` code and, for
 unexpected failures, a `detail` such as `PermissionError (EACCES)` or
 `CalledProcessError (git cat-file failed)` that never includes paths or file contents.
 Workflow commands print the same `detail` in their JSON beside `workflow-incomplete`.
@@ -602,13 +613,17 @@ The repository path must be the top-level folder of its Git repository; a subfol
 stops with `not-repository-root`.
 
 A workflow command can also take a remote instead of a checkout: `OWNER/REPO` (GitHub),
-`https://`, `ssh://`, `file://` or `git@host:path`. `preflight` makes a fresh `--mirror`
-clone of every ref into the run's state folder, records the URL and each ref's SHA in
-`source.json`, and checks out the default branch beside it; later commands with the same
-remote and `--run` use that clone and never fetch or push. `--use-git-credentials` lets
-that clone ask your global Git credential helpers. `approve` refuses that remote or its mirror as `--target` (`target-is-source`). HTTPS URLs that carry a user, query
-or fragment stop with `source-url-credentials`; a failed clone stops with
-`source-clone-failed`, and a later command before `preflight` stops with `source-not-cloned`.
+`https://`, `ssh://`, `file://` or `git@host:path`. `preflight` and `release` can
+start a remote run. They create a mirror and record its URL and refs in
+`source.json`. Pass `--source-revision` to select a branch, tag, or commit from
+the mirror. The tool checks out the resolved commit and records it in
+`source.json`. By default, a new run starts at the remote's HEAD. Later commands
+with the same remote and `--run` use the local copy. `--use-git-credentials` lets
+the initial clone use your global Git credential helpers.
+`approve` refuses that remote or its mirror as `--target` (`target-is-source`).
+HTTPS URLs that carry a user, query or fragment stop with `source-url-credentials`.
+A failed clone stops with `source-clone-failed`. A command that needs an existing
+remote run stops with `source-not-cloned` if the clone is missing.
 
 ## Outcome and export receipt
 
@@ -682,13 +697,16 @@ the VM's output. If Coldbox does not answer, verification is INCOMPLETE
 `verify-backend-unavailable` unless you also pass `--allow-host-fallback`. Real browser, account, hardware and deployment checks stay
 manual. This tool starts no services or timers itself.
 
+Preflight retains up to 64 results in its local cache. On a cache write it removes
+the oldest cache entries first. Use `preflight --no-cache` to bypass the cache.
+
 ## Development
 
 ```sh
 python3 -m unittest discover -s tests -q
 ```
 
-Tests use synthetic repositories and a fake external denylist in temporary folders;
+Tests use synthetic repositories and a sample external denylist in temporary folders;
 they do not load user privacy files or use network services.
 
 ### Offline CLI proof
@@ -702,8 +720,8 @@ python3 -m unittest discover -s tests -p test_audit_rework.py -k _cli_ -v
 ```
 
 The command should pass (exit code 0). These tests launch
-`python release_check.py ... --verify` as a subprocess against generated fake
-repositories. Their quickstart copies bundled fake distribution metadata into the
+`python release_check.py ... --verify` as a subprocess against generated test
+repositories. Their quickstart copies bundled sample distribution metadata into the
 fresh verification venv; no package download or real dependency is needed.
 
 `test_v3_r2_cli_permissive_weak_and_unlabelled` checks MIT, Apache, BSD, LGPL, MPL,
@@ -763,3 +781,28 @@ change invalidates the review. A review matches one finding, never a path, categ
 repository. Genuine personal data (real names, emails, phone numbers, addresses,
 private paths, faces) is not a false positive and stays blocking. Approvals without
 `classification` keep their existing exact-match behaviour.
+
+## Offline worktree audit
+
+Run `coldrelease audit .` from the worktree root or pass its path. The
+audit scans tracked and visible untracked working files for secrets and
+private data, and checks for a recognized root license. It uses the built-in
+detectors and accepts extra terms and patterns through `--denylist FILE` or
+`COLDRELEASE_DENYLIST`. It runs locally without a token and prints the report
+to stdout. Add `--json` for a report with `schema_version: 1`.
+
+- **0 (Green)** means no findings.
+- **1 (Red)** means the audit found at least one risk.
+- **2 (Yellow)** means the audit is incomplete.
+
+Use the release workflow to check Git history, dependencies, and the final
+export before publishing.
+
+Use `coldrelease scaffold FILE [REPO]` to create one of the files below.
+Scaffolding refuses to overwrite an existing path.
+
+- `.env.example` lists variable names from local dotenv files with blank
+  values. It uses `APP_SETTING=` when it finds no keys.
+- `SECURITY.md` contains a private vulnerability reporting policy template.
+- `LICENSE` contains the MIT template. Replace the holder placeholder
+  with the actual copyright holder before using it.

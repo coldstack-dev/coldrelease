@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import unittest
@@ -37,6 +38,17 @@ class SurveyTests(unittest.TestCase):
         self.addCleanup(self.testbed.doCleanups)
         self.root = self.testbed.root
         self.passing = self.testbed.repo
+        self.marker = self.root / "recipe-ran"
+        probe = "record-survey-execution"
+        tool = self.root / probe
+        tool.write_text("#!/bin/sh\ntouch " + shlex.quote(str(self.marker)) + "\n")
+        tool.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]))
+        (self.passing / "README.md").write_text("# Testbed\n## Honest limitations\nSynthetic only.\n" + probe + "\n")
+        self.testbed.manifest["quickstart"][0]["argv"] = [probe]
+        self.testbed.manifest["verify_tools"] = [probe]
+        (self.passing / "release-check.json").write_text(json.dumps(self.testbed.manifest))
+        self.testbed.commit("Marker recipe")
         self.failing = self.root / "failing"
         subprocess.run(["git", "clone", "-q", str(self.passing), str(self.failing)], check=True, capture_output=True)
         (self.failing / "SECURITY.md").unlink()
@@ -54,28 +66,72 @@ class SurveyTests(unittest.TestCase):
         return (rc.git(repo, "rev-parse", "HEAD"), rc.git(repo, "status", "--porcelain", "--untracked-files=all"),
                 rc.git(repo, "for-each-ref"))
 
+    def discovery_run(self, repo):
+        report, = workflow.state_root(repo).glob("*/source-discovery.json")
+        return report.parent.name
+
     def test_list_file_preflights_each_source_and_prints_a_readiness_table(self):
         listing = self.root / "repos.txt"
         hidden = self.root / "HiddenPerson"
         passing, failing, missing = hidden / "passing", hidden / "failing", hidden / "absent"
         shutil.copytree(self.passing, passing, symlinks=True)
         shutil.copytree(self.failing, failing, symlinks=True)
-        listing.write_text(f"# synthetic portfolio\n{passing}\n\n  {failing}  \n{missing}\n")
-        before = [self.snapshot(repo) for repo in (passing, failing)]
+        exposed = hidden / "exposed"
+        shutil.copytree(self.passing, exposed, symlinks=True)
+        (exposed / "old.txt").write_text("HiddenPerson")
+        for args in (("add", "old.txt"), ("commit", "-qm", "old"), ("rm", "-q", "old.txt"), ("commit", "-qm", "remove")):
+            rc.git(exposed, *args)
+        listing.write_text(f"# synthetic portfolio\n{passing}\n\n{exposed}\n  {failing}  \n{missing}\n")
+        before = [self.snapshot(repo) for repo in (passing, exposed, failing)]
         code, output = self.cli(str(listing))
         self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines(), [
-            "| Repository | Outcome | Top blockers by category | Missing documents |",
-            "| --- | --- | --- | --- |",
-            f"| {redacted(passing)} | PASS | none | none |",
-            f"| {redacted(failing)} | FAIL | quality 2 | SECURITY.md, .github/ISSUE_TEMPLATE |",
-            f"| {redacted(missing)} | INCOMPLETE | git-read-failed | none |",
+            "| Repository | Outcome | Top blockers by category | Missing documents | Source discovery |",
+            "| --- | --- | --- | --- | --- |",
+            f"| {redacted(passing)} | PASS | none | none | exposure: none; coverage: none; run: {self.discovery_run(passing)} |",
+            f"| {redacted(exposed)} | FAIL | none | none | exposure: personal 1; coverage: none; run: {self.discovery_run(exposed)} |",
+            f"| {redacted(failing)} | FAIL | quality 2 | SECURITY.md, .github/ISSUE_TEMPLATE | exposure: none; coverage: none; run: {self.discovery_run(failing)} |",
+            f"| {redacted(missing)} | INCOMPLETE | git-read-failed | none | unavailable |",
+            "",
+            "PASS covers structural preflight and static inspection of tracked files, eligible untracked files, "
+            "and history reachable from local refs and reflogs. Ignored untracked files and untracked generated directories "
+            "are outside the scan. Recipe execution and dependency/export verification are deferred.",
             workflow.NOTICE,
         ])
-        self.assertEqual([self.snapshot(repo) for repo in (passing, failing)], before)
+        self.assertEqual([self.snapshot(repo) for repo in (passing, exposed, failing)], before)
+        self.assertFalse(self.marker.exists())
+        subprocess.run(self.testbed.manifest["quickstart"][0]["argv"], cwd=passing, check=True)
+        self.assertTrue(self.marker.is_file())
         state = self.root / "state"
         self.assertTrue(list(state.rglob("preflight-*.json")))
         self.assertFalse([p for p in state.rglob("*") if p.name in {"export.json", "approval.json", "attempts", "publication.json"}])
+        listing.write_text(f"{exposed}\n")
+        with patch.object(workflow, "preflight", side_effect=ValueError("structural failure")):
+            code, output = self.cli(str(listing))
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"| {redacted(exposed)} | FAIL | workflow-incomplete | none | exposure: personal 1", output)
+
+    def test_coverage_is_incomplete_and_survives_later_structural_error(self):
+        listing = self.root / "repos.txt"
+        listing.write_text(f"{self.passing}\n")
+        history = rc.Scanner.history
+
+        def uncovered(scanner, *args, **kwargs):
+            history(scanner, *args, **kwargs)
+            scanner.add("history", "coverage", "synthetic-uncovered", "history")
+
+        with patch.object(rc.Scanner, "history", uncovered):
+            code, output = self.cli(str(listing))
+            self.assertEqual(code, 2, output)
+            self.assertIn("exposure: none; coverage: synthetic-uncovered 1", output)
+            with patch.object(workflow, "preflight", side_effect=ValueError("structural failure")):
+                code, output = self.cli(str(listing))
+                self.assertEqual(code, 2, output)
+                self.assertIn("exposure: none; coverage: synthetic-uncovered 1", output)
+            listing.write_text(f"{self.failing}\n")
+            code, output = self.cli(str(listing))
+            self.assertEqual(code, 1, output)
+            self.assertIn("| FAIL | quality 2 | SECURITY.md, .github/ISSUE_TEMPLATE | exposure: none; coverage: synthetic-uncovered 1", output)
 
     def test_owner_pattern_lists_repositories_with_github(self):
         (self.root / "synthetic-owner").mkdir()
@@ -86,7 +142,8 @@ class SurveyTests(unittest.TestCase):
         with patch.object(workflow, "GITHUB", github):
             code, output = self.cli("synthetic-owner/*")
         self.assertEqual((code, github.owners), (0, ["synthetic-owner"]), output)
-        self.assertEqual(output.splitlines()[2], "| synthetic-owner/ready | PASS | none | none |")
+        self.assertEqual(output.splitlines()[2], "| synthetic-owner/ready | PASS | none | none | "
+                         f"exposure: none; coverage: none; run: {self.discovery_run(self.passing)} |")
 
     def test_run_is_rejected(self):
         listing = self.root / "repos.txt"
@@ -115,7 +172,7 @@ class SurveyTests(unittest.TestCase):
 
     def test_table_cells_cannot_break_rows(self):
         table = workflow.survey_table([{"repository": "a|b\nc", "outcome": "PASS", "findings": [], "reasons": []}])
-        self.assertEqual(table.splitlines()[2], "| a\\|b\\nc | PASS | none | none |")
+        self.assertEqual(table.splitlines()[2], "| a\\|b\\nc | PASS | none | none | unavailable |")
 
     def test_github_listing_is_validated(self):
         def gh(stdout, returncode=0):

@@ -100,7 +100,7 @@ class OwnerPublicPushCommandTests(unittest.TestCase):
     def test_ship_and_publish_refuse_when_the_owner_says_no_after_the_push(self):
         for command in ("ship", "publish"):
             with self.subTest(command=command), patch.object(rc, "verify", side_effect=flows.verified):
-                self.flow.assert_status(self.flow.cli(command, *self.flow.target_flags()), "INCOMPLETE", "owner-public-push-no")
+                self.flow.assert_status(self.flow.cli(command, *self.flow.target_flags()), "FAIL", "owner-public-push-no")
                 self.assertFalse((self.flow.run / "published.json").exists())
 
 

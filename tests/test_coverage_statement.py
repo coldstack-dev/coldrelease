@@ -7,8 +7,68 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import release_check as rc
+from test_metadata_scan import png
+from tests import test_release_check as fixtures
+
+
+class AssetReviewTests(unittest.TestCase):
+    def test_export_requires_exact_visual_reviews_for_png_and_pdf(self):
+        testbed = fixtures.AuditTests()
+        testbed.setUp()
+        self.addCleanup(testbed.doCleanups)
+        stream = zlib.compress(b"<< /Title (Sample report) >>")
+        assets = {
+            "screen.png": (png([(b"tEXt", b"Title\0Sample screen")]), ["PNG tEXt"]),
+            "report.pdf": (b"%PDF-1.7\n1 0 obj << /Filter /FlateDecode >> stream\n" + stream
+                           + b"\nendstream endobj\n%%EOF\n", ["PDF Info strings"]),
+        }
+        for name, (raw, _) in assets.items():
+            (testbed.repo / name).write_bytes(raw)
+
+        def export(name, expected):
+            code, out, err = testbed.run_cli("--verify", "--scrub-plan", "--export", str(testbed.root / name))
+            self.assertEqual(code, expected, out + err)
+            summary, _ = out.split("\n", 1)
+            path = testbed.root / "reports" / json.loads(summary)["report"]
+            return json.loads(path.read_text()), path.with_suffix(".md").read_text()
+
+        report, markdown = export("pending", 2)
+        candidate = report["export"]
+        self.assertEqual(candidate["outcome"], "INCOMPLETE")
+        reviews = report["scrub_plan"]["review_media"]
+        self.assertEqual({f["path"] for f in reviews}, set(assets))
+        for review in reviews:
+            self.assertIn("metadata_decoded", review)
+            self.assertEqual(review["metadata_decoded"], assets[review["path"]][1])
+            self.assertEqual(review["review_action"], "Inspect the rendered image for private content or exclude the asset."
+                             if review["path"] == "screen.png"
+                             else "Inspect the rendered PDF pages for private content or exclude the asset.")
+        self.assertIn("| Embedded metadata | checked | PDF Info strings, PNG tEXt", markdown)
+        self.assertIn("| Visual content | manual review |", markdown)
+
+        approvals = [{k: f[k] for k in ("scope", "kind", "path", "fingerprint")}
+                     for f in candidate["findings"] if f["category"] == "media"]
+        manifest_path = testbed.repo / "release-check.json"
+        testbed.manifest["approvals"] = [a for a in approvals if a["path"] == "screen.png"]
+        manifest_path.write_text(json.dumps(testbed.manifest))
+        report, _ = export("partially-reviewed", 2)
+        self.assertEqual({f["path"] for f in report["export"]["findings"] if not f["reviewed"]}, {"report.pdf"})
+
+        testbed.manifest["exclude"] = ["report.pdf"]
+        manifest_path.write_text(json.dumps(testbed.manifest))
+        report, _ = export("pdf-excluded", 0)
+        self.assertEqual(report["export"]["coverage"]["excluded_paths"]["manifest"], ["report.pdf"])
+
+        testbed.manifest["exclude"] = []
+        testbed.manifest["approvals"] = approvals
+        manifest_path.write_text(json.dumps(testbed.manifest))
+        export("reviewed", 0)
+        (testbed.repo / "screen.png").write_bytes(png([(b"tEXt", b"Title\0Updated screen")]))
+        report, _ = export("changed", 2)
+        self.assertEqual({f["path"] for f in report["export"]["findings"] if not f["reviewed"]}, {"screen.png"})
 
 
 class CoverageStatementTests(unittest.TestCase):
@@ -106,6 +166,24 @@ class CoverageStatementTests(unittest.TestCase):
         self.assertIn("Excluded by release-check.json: notes/draft.txt", markdown)
         self.assertIn("Media pending review: history logo.png, tree logo.png", markdown)
         self.assertIn("History refs scanned: refs/heads/main, refs/heads/side, HEAD, reflogs", markdown)
+
+    def test_metadata_coverage_distinguishes_decoded_unreadable_and_unsupported(self):
+        (self.repo / "logo.png").write_bytes(png([(b"zTXt", b"Title\0\0" + zlib.compress(b"Sample")),
+                                                (b"iTXt", b"Unreadable\0")]))
+        (self.repo / "clip.webp").write_bytes(b"RIFF\0\0\0\0WEBP")
+        reports = self.root / "reports"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc.main([str(self.repo), "--denylist", str(self.denylist), "--reports", str(reports), "--scrub-plan"])
+        path = next(reports.rglob("report.json"))
+        report = json.loads(path.read_text())
+        coverage = {row["category"]: row for row in report["coverage"]["categories"]}
+        self.assertIn("Embedded metadata", coverage)
+        self.assertIn("PNG zTXt", coverage["Embedded metadata"]["detail"])
+        self.assertIn("PNG", coverage["Unreadable metadata"]["detail"])
+        self.assertIn(".webp", coverage["Unsupported metadata"]["detail"])
+        unreadable = report["scrub_plan"]["unreadable_metadata"]
+        self.assertEqual([(f["kind"], f["path"]) for f in unreadable], [("metadata-unreadable", "logo.png")])
+        self.assertIn("Repair or exclude the asset with unreadable metadata.", path.with_suffix(".md").read_text())
 
 
 if __name__ == "__main__":

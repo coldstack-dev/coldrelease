@@ -16,6 +16,7 @@ import release_workflow as workflow
 import test_release_check as fixtures
 
 
+REAL_BANDIT = shutil.which("bandit")
 OSV_ADVISORY = {
     "schema_version": "1.6.0", "id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z",
     "aliases": ["CVE-2019-10906", "PYSEC-2019-217"], "summary": "Jinja2 sandbox escape via string formatting",
@@ -47,6 +48,7 @@ class WorkflowTests(unittest.TestCase):
         self.addCleanup(environ.stop)
         subprocess.run(["git", "init", "-q", "--bare", str(self.remote)], check=True, capture_output=True)
         self.run = workflow.run_directory(self.repo, "first")
+        self.enterContext(WorkflowTests.fake_scanners(self))
 
     def cli(self, command, *extra, run="first", real=False):
         args = [command, str(self.repo), "--denylist", str(self.testbed.denylist), "--run", run, *extra]
@@ -100,20 +102,62 @@ class WorkflowTests(unittest.TestCase):
     def remote_head(self, ref="refs/heads/main"):
         return rc.git(self.repo, "ls-remote", "--refs", str(self.remote), ref).decode().strip().split("\t")[0]
 
-    def fake_gitleaks(self):
-        folder = self.root / "scanner-bin"
-        folder.mkdir()
+    def fake_gitleaks(self, findings=()):
+        folder = self.root / "fixture-bin"
+        folder.mkdir(exist_ok=True)
         binary = folder / "gitleaks"
         binary.write_text('#!' + sys.executable + '\nimport pathlib, sys\nargs = sys.argv[1:]\n'
                           'if args == ["version"]:\n print("8.24.0"); sys.exit(0)\n'
                           'if args == ["git", "--help"]:\n print("--config --gitleaks-ignore-path --ignore-gitleaks-allow --redact '
                           '--no-banner --exit-code --report-format --report-path --log-opts"); sys.exit(0)\n'
-                          'pathlib.Path(args[args.index("--report-path") + 1]).write_text("[]")\n')
+                          'pathlib.Path(args[args.index("--report-path") + 1]).write_text(' + repr(json.dumps(list(findings))) + ')\n'
+                          'sys.exit(' + str(int(bool(findings))) + ')\n')
         binary.chmod(0o700)
         return patch.dict(os.environ, {"PATH": str(folder) + os.pathsep + os.environ["PATH"]})
 
+    def fake_scanners(self, findings=()):
+        env = WorkflowTests.fake_gitleaks(self, findings)
+        folder = self.root / "fixture-bin"
+        WorkflowTests.fake_trufflehog(self, 'print(json.dumps({"msg": "finished scanning"}))\n').rename(folder / "trufflehog")
+        WorkflowTests.fake_bandit(self, {"errors": [], "results": []}, 0, binary=folder / "bandit")
+        return env
+
+    def fake_dependencies(self, name):
+        report = {"results": [{"source": {"path": "CLONE/" + name}, "packages": [
+            {"package": {"name": "testbed", "version": "0.1.0", "ecosystem": "PyPI"}}]}]}
+        binary = WorkflowTests.fake_osv(self, WorkflowTests.osv_body(self, report, 0))
+        binary.rename(self.root / "fixture-bin" / "osv-scanner")
+
+    def test_scanner_failure_is_the_verdict_in_every_export_artifact(self):
+        private_value = "testbed-only-sensitive-marker"
+        with self.fake_scanners([{"Secret": private_value}]), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan", "--scanner", "gitleaks"), "PASS")
+            result = self.assert_status(self.cli("export", "--verify"), "FAIL")
+        attempt = self.run / "attempts" / result["attempt"]
+        report = workflow.read_json(attempt / "report.json")
+        receipt = workflow.read_json(attempt / "receipt.json")
+        self.assertEqual((report["outcome"], report["ready"], receipt["outcome"]), ("FAIL", False, "FAIL"))
+        self.assertEqual(result["reasons"], receipt["reasons"])
+        self.assertEqual(receipt["reasons"], report["reasons"])
+        self.assertEqual(self.run / result["report"], attempt / "report.json")
+        scan = next(s for s in report["scanners"] if s["name"] == "gitleaks")
+        self.assertEqual((scan["name"], scan["outcome"], scan["scope"], scan["reason"]),
+                         ("gitleaks", "FAIL", "candidate Git history", "scanner-findings"))
+        scanner_receipt = next(s for s in workflow.read_json(attempt / "scanners.json") if s["name"] == "gitleaks")
+        self.assertEqual(scan["output_sha256"], scanner_receipt["output_sha256"])
+        self.assertEqual(scan["result_sha256"], rc.sha256(rc.canonical_json(scanner_receipt)))
+        self.assertEqual((report["export_head"], report["export_tree"]), (receipt["export_head"], receipt["export_tree"]))
+        self.assertIn("README.md", report["allowlist_diff"]["added"])
+        self.assertIn("excluded_paths", report["coverage"])
+        markdown = (attempt / "report.md").read_text()
+        self.assertIn("Outcome: FAIL", markdown)
+        self.assertIn("gitleaks | FAIL | candidate Git history | scanner-findings", markdown)
+        self.assertNotIn(private_value, json.dumps(report) + markdown)
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+        self.assertFalse((self.run / "approval.json").exists())
+
     def test_cli_unsafe_repaired_blocked_then_guarded_push_and_publish(self):
-        self.enterContext(self.fake_gitleaks())
+        self.enterContext(self.fake_scanners())
         leak = self.repo / "leak.txt"
         leak.write_text("Hidden" + "Person")
         self.testbed.commit("Unsafe synthetic testbed")
@@ -124,7 +168,7 @@ class WorkflowTests(unittest.TestCase):
         self.testbed.commit("Repair testbed")
         self.assert_status(self.cli("check", "--verify", real=True), "PASS")
         exported = self.assert_status(self.cli("export", "--verify", real=True), "PASS")
-        self.assertEqual(exported["scanners"], [{"name": "gitleaks", "outcome": "PASS"}])
+        self.assertEqual(exported["scanners"], [{"name": name, "outcome": "PASS"} for name in ("bandit", "gitleaks", "trufflehog")])
         approval = self.assert_status(self.cli("approve", *self.target_flags(), real=True), "PASS")
         self.assertEqual(approval["outstanding_findings"], 0)
         self.assert_status(self.cli("publish", *self.target_flags(), real=True), "INCOMPLETE", "release-not-pushed")
@@ -179,6 +223,37 @@ class WorkflowTests(unittest.TestCase):
         self.assert_status(self.cli("preflight"), "FAIL")
         self.assert_status(self.cli("plan", run="blocked"), "INCOMPLETE", "preflight-not-pass")
         self.assertFalse((workflow.run_directory(self.repo, "blocked") / "public-export.txt").exists())
+
+    def test_approval_requires_an_actual_mit_copyright_notice(self):
+        license_file = self.repo / "LICENSE"
+        valid = license_file.read_bytes()
+        exported = self.export()
+        self.prepare()
+        self.assertEqual((exported / "export" / "LICENSE").read_bytes(), valid)
+
+        notice = next(line for line in valid.splitlines(keepends=True) if line.startswith(b"Copyright"))
+        for run, replacement in (
+            ("missing", b""),
+            ("template", b"Copyright (c) {holder}\n"),
+            ("placeholder", b"Copyright (c) 2026 Your Name\n"),
+            ("company", b"Copyright (c) 2026 Your Company\n"),
+            ("mixed", notice + b"Copyright (c) 2026 Copyright Holder\n"),
+        ):
+            with self.subTest(run=run):
+                license_file.write_bytes(valid)
+                if self.testbed.git("status", "--porcelain", "--", "LICENSE"):
+                    self.testbed.commit("Restore MIT notice")
+                with patch.object(workflow.shutil, "which", return_value=None):
+                    self.assert_status(self.cli("plan", "--scanner", "gitleaks", run=run), "PASS")
+                license_file.write_bytes(valid.replace(notice, replacement))
+                self.testbed.commit("Change MIT notice")
+                with (patch.object(rc, "verify", side_effect=verified),
+                      patch.object(workflow, "scan_export", side_effect=self.passing_scan)):
+                    result = self.cli("export", "--verify", run=run)
+                approval_code, approval = self.cli("approve", *self.target_flags(), run=run)
+                self.assertNotEqual(approval_code, 0, approval)
+                self.assert_status(result, "INCOMPLETE", "preflight-not-pass")
+                self.assertFalse((workflow.run_directory(self.repo, run) / "approval.json").exists())
 
     def test_plan_never_grows_allowlist_and_rejects_untracked_forbidden_and_symlink(self):
         (self.repo / "AGENTS.md").write_text("Local instructions")
@@ -237,7 +312,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_receipt_and_approval_bind_the_source_commit_and_exports_repeat_the_tree(self):
         first = self.export()
-        with patch.object(rc, "verify", side_effect=verified), self.fake_gitleaks():
+        with patch.object(rc, "verify", side_effect=verified), self.fake_scanners():
             self.assert_status(self.cli("export", "--verify"), "PASS")
         second = self.run / "attempts" / workflow.read_json(self.run / "export.json")["attempt"]
         self.assertNotEqual(first, second)
@@ -246,12 +321,141 @@ class WorkflowTests(unittest.TestCase):
                   "source_tree": rc.git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip()}
         for receipt in receipts:
             self.assertEqual({k: receipt[k] for k in source}, source)
+            self.assertEqual(receipt.keys(), rc.RECEIPT_FIELDS | source.keys())
         self.assertEqual(receipts[0]["export_tree"], receipts[1]["export_tree"])
         self.prepare()
         record = workflow.read_json(self.run / "approval.json")
         self.assertEqual({k: record[k] for k in source}, source)
         self.push()
         self.assert_status(self.cli("publish", *self.target_flags()), "PASS")
+
+    def test_fork_contribution_receipt_binds_the_upstream_base(self):
+        base = rc.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        with (self.repo / "README.md").open("a") as readme:
+            readme.write("\nA contribution.\n")
+        self.testbed.commit("Add contribution")
+        head = rc.git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+        self.assert_status(self.cli("plan"), "PASS")
+        with patch.object(rc, "verify", side_effect=verified):
+            try:
+                result = self.cli("export", "--verify", "--upstream-base", base)
+            except SystemExit as error:
+                self.fail(f"Contribution export exited before returning a result (exit {error.code})")
+            self.assert_status(result, "PASS")
+
+        attempt = self.latest_attempt("export")
+        with patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("export", "--verify", "--upstream-base", head),
+                               "INCOMPLETE", "upstream-base-mismatch")
+
+        receipt = workflow.read_json(attempt / "receipt.json")
+        self.assertEqual(receipt["source_head"], head)
+        self.assertEqual(receipt["upstream_base"], base)
+        digest = receipt.pop("receipt_sha256")
+        self.assertEqual(digest, rc.sha256(rc.canonical_json(receipt)))
+        del receipt["upstream_base"]
+        self.assertNotEqual(digest, rc.sha256(rc.canonical_json(receipt)))
+
+    def approve_new_fork(self, status):
+        base = self.testbed.git("rev-parse", "HEAD").decode().strip()
+        (self.repo / "contribution.txt").write_text("A contribution.\n")
+        self.testbed.commit("Add contribution")
+        target = "https://github.com/fixture-user/calc.git"
+        ref = "refs/heads/contribution"
+        if status == 404:
+            response = subprocess.CompletedProcess([], 1, b'{"message":"Not Found","status":"404"}',
+                                                   b"gh: Not Found (HTTP 404)\n")
+        else:
+            response = subprocess.CompletedProcess([], 1, b"", b"gh: Forbidden (HTTP 403)\n")
+        git = rc.git
+
+        def local_git(directory, *args, **kwargs):
+            if args[0] == "ls-remote":
+                self.assertNotIn(target, args)
+            return git(directory, *args, **kwargs)
+
+        def github(timeout, *args):
+            if "repos/fixture-user/calc" in args:
+                return response
+            if status == 403 and "repos/fixture-user/calc/rules/branches/contribution" in args:
+                return subprocess.CompletedProcess(args, 0, b"[]", b"")
+            return subprocess.CompletedProcess(args, 1, b"", b"gh: Not Found (HTTP 404)\n")
+
+        with (self.fake_scanners(), patch.object(workflow, "scan_export", side_effect=self.passing_scan),
+              patch.object(rc, "verify", side_effect=verified), patch.object(workflow.GITHUB, "gh", side_effect=github),
+              patch.object(rc, "git", side_effect=local_git)):
+            self.assert_status(self.cli("plan", "--scanner", "gitleaks"), "PASS")
+            self.assert_status(self.cli("export", "--verify", "--upstream-base", base), "PASS")
+            result = self.cli("approve", *self.target_flags(target=target, ref=ref))
+        return result, base, ref
+
+    def test_fork_contribution_approval_accepts_missing_fork(self):
+        result, base, ref = self.approve_new_fork(404)
+        approved = self.assert_status(result, "PASS")
+        head = self.testbed.git("rev-parse", "HEAD").decode().strip()
+        tree = self.testbed.git("rev-parse", "HEAD^{tree}").decode().strip()
+        self.assertEqual(approved["release_head"], head)
+        self.assertIsNone(approved["expected_public_head"])
+        guard = self.home / ".local/state/coldlocker/release-approvals/fixture-user__calc" / head
+        record = workflow.read_json(guard / "approval.json")
+        receipt = workflow.read_json(guard / "receipt.json")
+        self.assertEqual((record["ref"], record["release_head"], record["expected_public_head"]), (ref, head, None))
+        self.assertEqual((receipt["source_head"], receipt["export_tree"], receipt["upstream_base"]), (head, tree, base))
+
+    def test_fork_contribution_approval_refuses_forbidden_fork_lookup(self):
+        result, _, _ = self.approve_new_fork(403)
+        self.assert_status(result, "INCOMPLETE", "github-unreadable")
+        self.assertFalse((self.run / "approval.json").exists())
+        self.assertFalse((self.home / ".local/state/coldlocker/release-approvals/fixture-user__calc").exists())
+
+    def test_fork_contribution_approval_binds_the_commit_pushed(self):
+        base = rc.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        (self.repo / "contribution.txt").write_text("A contribution.\n")
+        self.testbed.commit("Add contribution")
+        head = rc.git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+        rc.git(self.remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        with (self.fake_scanners(), patch.object(workflow, "scan_export", side_effect=self.passing_scan),
+              patch.object(rc, "verify", side_effect=verified)):
+            for run, ref in (("first", "refs/heads/main"), ("topic", "refs/heads/contribution")):
+                self.assert_status(self.cli("plan", "--scanner", "gitleaks", run=run), "PASS")
+                directory = workflow.run_directory(self.repo, run)
+                flags = self.target_flags(ref=ref)
+                if run == "topic":
+                    rc.git(self.remote, "update-ref", "refs/heads/main", base)
+                    allowlist = directory / "public-export.txt"
+                    full_allowlist = allowlist.read_text()
+                    allowlist.write_text(full_allowlist.replace("contribution.txt\n", ""))
+                    self.assert_status(self.cli("export", "--verify", "--upstream-base", base, run=run), "PASS")
+                    self.assert_status(self.cli("approve", *flags, run=run), "INCOMPLETE", "contribution-tree-mismatch")
+                    allowlist.write_text(full_allowlist)
+                exported = self.assert_status(self.cli("export", "--verify", "--upstream-base", base, run=run), "PASS")
+                receipt = workflow.read_json(directory / "attempts" / exported["attempt"] / "receipt.json")
+                if run == "topic":
+                    rc.git(self.remote, "update-ref", "refs/heads/extra", base)
+                    self.assert_status(self.cli("approve", *flags, run=run), "FAIL", "published-extra-refs")
+                    rc.git(self.remote, "update-ref", "-d", "refs/heads/extra")
+                approved = self.assert_status(self.cli("approve", *flags, run=run), "PASS")
+                self.assertEqual(approved["release_head"], head)
+                self.assertIsNone(approved["expected_public_head"])
+                approval = workflow.read_json(directory / "approval.json")
+                self.assertEqual(approval["release_head"], receipt["source_head"])
+                self.assertEqual(approval["receipt_sha256"], receipt["receipt_sha256"])
+                self.assertEqual(receipt["upstream_base"], base)
+                self.assertEqual(receipt["export_tree"], rc.git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip())
+                self.push(run=directory)
+                self.assertEqual(self.remote_head(ref), head)
+                if run == "topic":
+                    shipped = self.assert_status(self.cli("ship", *flags, run=run), "PASS")
+                    self.assertEqual(shipped["final_gate"]["outcome"], "PASS")
+                    with patch.object(workflow, "anonymous_url", return_value=str(self.remote)):
+                        confirmed = self.assert_status(self.cli("confirm-public", run=run), "PASS")
+                    self.assertEqual(confirmed["published_head"], head)
+                else:
+                    self.assert_status(self.cli("publish", *flags, run=run), "PASS")
+        self.assertEqual(self.remote_head(), base)
+        self.assertEqual(rc.git(self.remote, "rev-parse", head + "^").decode().strip(), base)
 
     def latest_attempt(self, prefix):
         return max(self.run.joinpath("attempts").glob(prefix + "-*"), key=lambda path: path.stat().st_mtime_ns)
@@ -310,7 +514,7 @@ class WorkflowTests(unittest.TestCase):
         def not_installed(repo, report_dir, scanner, manifest, timeout, **kwargs):
             scanner.add("verification", "quality", "project-not-installed", "pyproject.toml")
             return {"status": "pass", "dependencies": {"blocked": 0},
-                    "commands": [{"step": 1, "role": "quickstart", "exit_code": 0, "output_fingerprint": "0"}]}
+                    "commands": [{"step": 1, "role": "quickstart", "exit_code": 0, "duration_ms": 1, "output_fingerprint": "0"}]}
         self.assert_status(self.cli("plan"), "PASS")
         with patch.object(rc, "verify", side_effect=not_installed):
             self.cli("check", "--verify")
@@ -432,14 +636,14 @@ class WorkflowTests(unittest.TestCase):
         self.push()
         (self.run / "plan.json").write_text('{"scanners":[]}')
         (attempt / "scanners.json").write_text('[]')
-        self.assert_status(self.cli("publish", *self.target_flags()), "INCOMPLETE", "scanner-selection")
+        self.assert_status(self.cli("publish", *self.target_flags()), "INCOMPLETE", "coverage-required")
         self.assertFalse((self.run / "published.json").exists())
 
     def test_scanner_digest_and_head_must_match_the_approval(self):
         attempt = self.export(("gitleaks",))
         scanners = next(c for c in workflow.read_json(attempt / "report.json")["coverage"]["categories"]
                         if c["category"] == "external scanners")
-        self.assertEqual(scanners["status"], "run after this report")
+        self.assertEqual(scanners["status"], "see scanner results")
         self.assertIn("gitleaks", scanners["detail"])
         self.prepare()
         self.push()
@@ -493,23 +697,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.remote_head(), old)
         self.assertNotEqual(old, workflow.read_json(attempt / "receipt.json")["export_head"])
 
-    def test_other_target_refs_do_not_block_approve_or_publish(self):
+    def test_other_target_refs_block_approval(self):
         self.export()
         for ref in ("refs/heads/ci/coldbox", "refs/heads/release-v0.1.1", "refs/tags/v0.1.1"):
             rc.git(self.repo, "push", str(self.remote), "HEAD:" + ref)
-        approved = self.prepare()
-        self.assertIsNone(workflow.read_json(self.run / "approval.json")["expected_public_head"])
-        self.push()
-        self.assertEqual(self.remote_head(), approved["release_head"])
-        self.assert_status(self.cli("publish", *self.target_flags()), "PASS")
+        result = self.assert_status(self.cli("approve", *self.target_flags()), "FAIL", "published-extra-refs")
+        self.assertNotIn("push", result)
+        self.assertFalse((self.run / "approval.json").exists())
+        self.assertEqual(self.remote_head(), "")
 
-    def test_a_detached_target_head_does_not_block_approve_or_publish(self):
+    def test_a_detached_target_head_blocks_approval(self):
         private = fixtures.private_root_commit(self.remote)
         rc.git(self.remote, "update-ref", "--no-deref", "HEAD", private)
         self.export()
-        self.prepare()
-        self.push()
-        self.assert_status(self.cli("publish", *self.target_flags()), "PASS")
+        result = self.assert_status(self.cli("approve", *self.target_flags()), "FAIL", "published-extra-refs")
+        self.assertNotIn("push", result)
+        self.assertFalse((self.run / "approval.json").exists())
+        self.assertEqual(self.remote_head(), "")
         self.assertEqual(rc.git(self.repo, "ls-remote", str(self.remote), "HEAD").decode().split("\t")[0], private)
 
     def public_history(self, *messages):
@@ -820,19 +1024,77 @@ class WorkflowTests(unittest.TestCase):
         record = self.assert_status(self.cli("approve", *self.target_flags(), run="second"), "PASS")
         self.assertEqual(record["allowlist_diff"], {"added": ["new.txt"], "removed": []})
 
-    def passing_scan(self, attempt, name, receipt, timeout, repo):
+    def passing_scan(self, attempt, name, receipt, timeout, repo, **kwargs):
         return {"name": name, "outcome": "PASS", "version": "synthetic", "output_sha256": "a" * 64,
+                **({"coverage": "covered"} if name == "osv-scanner" else {}),
+                **({"coverage": "checked"} if name in workflow.APPSEC_SCANNERS else {}),
                 "export_head": receipt["export_head"], "export_tree": receipt["export_tree"]}
 
-    def test_approval_requires_a_passing_secret_scanner(self):
-        self.export(("osv-scanner",))
-        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanners-required")
+    def test_default_coverage_blocks_approval_without_sast(self):
+        (self.repo / "tests/app.js").write_text("export const read = req => eval(req.query.x);\n")
+        self.testbed.commit("Add JavaScript fixture")
+
+        def scan(attempt, name, receipt, timeout, repo, **kwargs):
+            result = self.passing_scan(attempt, name, receipt, timeout, repo)
+            if name == "opengrep":
+                return {**result, "outcome": "INCOMPLETE", "reason": "scanner-missing", "version": None}
+            return result
+
+        with patch.object(workflow.shutil, "which", return_value=None), \
+                patch.object(workflow, "scan_export", side_effect=scan), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan"), "PASS")
+            exported = self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
+        report = workflow.read_json(self.run / exported["report"])
+        self.assertEqual(report.get("required_scanners"), ["bandit", "gitleaks", "opengrep", "trufflehog"])
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "coverage-required")
+        self.assertFalse((self.run / "approval.json").exists())
+
+    def test_owner_coverage_acceptance_binds_the_candidate_and_keeps_findings_blocking(self):
+        (self.repo / "tests/app.js").write_text("const count = 1;\n")
+        self.testbed.commit("Add JavaScript fixture")
+        outcome = "INCOMPLETE"
+
+        def scan(attempt, name, receipt, timeout, repo, **kwargs):
+            result = self.passing_scan(attempt, name, receipt, timeout, repo)
+            if name == "opengrep":
+                return {**result, "outcome": outcome,
+                        "reason": "scanner-missing" if outcome == "INCOMPLETE" else "scanner-findings"}
+            return result
+
+        with patch.object(workflow.shutil, "which", return_value=None), \
+                patch.object(workflow, "scan_export", side_effect=scan), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan"), "PASS")
+            self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
+            tree = workflow.read_json(workflow.export_attempt(self.run) / "receipt.json")["export_tree"]
+            policy = {"terms": ["HiddenPerson"], "coverage_acceptance": {"id": "risk_review", "export_tree": tree,
+                      "gaps": {"opengrep": "scanner-missing"}}}
+            self.testbed.denylist.write_text(json.dumps(policy))
+            self.assert_status(self.cli("export", "--verify"), "INCOMPLETE", "denylist-not-reference")
+            self.reference.write_text(rc.sha256(self.testbed.denylist.read_bytes()) + "\n")
+            exported = self.assert_status(self.cli("export", "--verify"), "PASS")
+            attempt = workflow.export_attempt(self.run)
+            self.assertIn("Owner coverage acceptance risk_review: opengrep (scanner-missing)", (attempt / "report.md").read_text())
+            self.assertIn({"name": "opengrep", "outcome": "INCOMPLETE"}, exported["scanners"])
+            self.prepare()
+
+            outcome = "FAIL"
+            self.assert_status(self.cli("export", "--verify"), "FAIL", "scanner-not-pass")
+            outcome = "INCOMPLETE"
+            (self.repo / "tests/app.js").write_text("const count = 2;\n")
+            self.testbed.commit("Change the candidate")
+            self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
+
+    def test_approval_requires_both_secret_scanners(self):
+        attempt = self.export(("osv-scanner",))
+        scans = attempt / "scanners.json"
+        scans.write_text(json.dumps([r for r in workflow.read_json(scans) if r["name"] != "trufflehog"]))
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "coverage-required")
         self.assertFalse((self.run / "approval.json").exists())
         self.assertEqual(list(workflow.guard_records_root().glob("*/*")), [])
         self.export(("gitleaks",), run="second")
         approved = self.assert_status(self.cli("approve", *self.target_flags(), run="second"), "PASS")
         self.assertNotIn("scanner_waiver", approved)
-        self.assertEqual([s["name"] for s in approved["scanners"]], ["gitleaks"])
+        self.assertEqual([s["name"] for s in approved["scanners"]], ["bandit", "gitleaks", "trufflehog"])
 
     def test_an_edited_record_without_a_secret_scanner_does_not_publish(self):
         self.export()
@@ -851,8 +1113,9 @@ class WorkflowTests(unittest.TestCase):
         self.assert_status(self.cli("plan", "--scanner", "gitleaks"), "PASS")
         with patch.object(rc, "verify", side_effect=verified), patch.object(workflow.shutil, "which", return_value=None):
             result = self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
-        self.assertEqual(result["scanners"], [{"name": "gitleaks", "outcome": "INCOMPLETE"}])
-        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+        self.assertEqual(result["scanners"], [{"name": name, "outcome": "INCOMPLETE"}
+                                              for name in ("bandit", "gitleaks", "trufflehog")])
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "coverage-required")
 
     def test_changed_recipe_blocks_approval(self):
         self.export()
@@ -969,11 +1232,11 @@ sys.exit(1)
         attempt = self.run / "attempts" / exported["attempt"]
         results = workflow.read_json(attempt / "scanners.json")
         self.assertEqual([(r["name"], r["outcome"], r.get("reason")) for r in results],
-                         [("gitleaks", "INCOMPLETE", "scanner-missing"), ("trufflehog", "INCOMPLETE", "scanner-missing")])
+                         [(name, "INCOMPLETE", "scanner-missing") for name in ("bandit", "gitleaks", "trufflehog")])
         self.assertIn("scanner: trufflehog INCOMPLETE (scanner-missing)", stderr.getvalue())
         with redirect_stderr(io.StringIO()):
             refused = self.cli("approve", *self.target_flags())
-        self.assert_status(refused, "INCOMPLETE", "scanner-not-pass")
+        self.assert_status(refused, "INCOMPLETE", "coverage-required")
         self.assertFalse((self.run / "approval.json").exists())
         receipt = workflow.read_json(attempt / "receipt.json")
         finished = 'print(json.dumps({"msg": "finished scanning"}))\n'
@@ -993,6 +1256,8 @@ sys.exit(1)
         binary = self.root / "osv-scanner"
         binary.write_text('#!' + sys.executable + '\nimport json, pathlib, sys\nargs = sys.argv[1:]\n'
                           'if args == ["--version"]:\n print("osv-scanner version: 9.9.9\\ncommit: synthetic"); sys.exit(0)\n'
+                          'if args == ["scan", "source", "--help"]:\n'
+                          ' print("--recursive --no-ignore --allow-no-lockfiles --all-packages --config --format --output-file"); sys.exit(0)\n'
                           'assert args[:2] == ["scan", "source"] and "--allow-no-lockfiles" in args\n'
                           'assert pathlib.Path(args[args.index("--config") + 1]).read_text() == ""\n'
                           'output, clone = pathlib.Path(args[args.index("--output-file") + 1]), args[-1]\n' + body)
@@ -1013,6 +1278,52 @@ sys.exit(1)
         return ('output.write_text(' + repr(json.dumps(report)) + '.replace("CLONE", clone))\n'
                 'sys.exit(' + str(code) + ')\n')
 
+    def test_osv_coverage_and_critical_advisories_gate_approval(self):
+        self.enterContext(self.fake_scanners())
+        critical = self.osv_report(max_severity="9.8", label="", events=({"introduced": "0"},))
+        clean = {"results": [{"source": {"path": "CLONE/uv.lock"}, "packages": [
+            {"package": {"name": "jinja2", "version": "2.10", "ecosystem": "PyPI"}}]}]}
+        partial = {"results": [{**clean["results"][0], "packages": [
+            {**clean["results"][0]["packages"][0], "vulnerabilities": []}]}]}
+        for run, filename, report, code, outcome, coverage in (
+            ("critical", "requirements.txt", critical, 1, "FAIL", "covered"),
+            ("clean", "requirements.txt", clean, 0, "PASS", "covered"),
+            ("partial", "requirements.txt", partial, 0, "INCOMPLETE", None),
+            ("unsupported", "requirements.custom", {"results": []}, 0, "INCOMPLETE", "uncovered"),
+        ):
+            with self.subTest(run=run):
+                (self.repo / filename).write_text(f"jinja2==2.10\n# {run}\n")
+                if run == "clean":
+                    (self.repo / "uv.lock").write_text("version = 1\n")
+                self.testbed.commit("Set dependency inventory")
+                binary = self.fake_osv(self.osv_body(report, code))
+                stderr = io.StringIO()
+                with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}), \
+                        patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
+                    self.assert_status(self.cli("plan", "--scanner", "gitleaks", "--scanner", "osv-scanner", run=run), "PASS")
+                    exported = self.cli("export", "--verify", run=run)
+                    attempt = exported[1]["attempt"]
+                    directory = workflow.run_directory(self.repo, run)
+                    results_path = directory / "attempts" / attempt / "scanners.json"
+                    results = workflow.read_json(results_path)
+                    osv = next(r for r in results if r["name"] == "osv-scanner")
+                    if run == "clean":
+                        legacy = {key: value for key, value in osv.items() if key != "coverage"}
+                        results_path.write_text(json.dumps([legacy if r == osv else r for r in results]))
+                        self.assert_status(self.cli("approve", *self.target_flags(), run=run), "INCOMPLETE", "coverage-required")
+                        results_path.write_text(json.dumps(results))
+                    approval = self.cli("approve", *self.target_flags(), run=run)
+                self.assert_status(approval, "PASS" if outcome == "PASS" else "INCOMPLETE",
+                                   None if outcome == "PASS" else "scanner-not-pass" if outcome == "FAIL" else "coverage-required")
+                self.assertEqual((directory / "approval.json").exists(), outcome == "PASS")
+                self.assert_status(exported, outcome)
+                self.assertEqual(osv.get("coverage"), coverage)
+                if run == "partial":
+                    self.assertEqual(osv["reason"], "scanner-report")
+                if coverage == "uncovered":
+                    self.assertIn("Manual dependency review required", stderr.getvalue())
+                (self.repo / filename).unlink()
+
     def test_osv_scanner_blocks_only_fixable_critical_or_high_advisories(self):
         attempt = self.export()
         receipt = workflow.read_json(attempt / "receipt.json")
@@ -1020,10 +1331,10 @@ sys.exit(1)
         for report, code, expected in [
             (self.osv_report(), 1, ("FAIL", "scanner-findings", True)),
             (self.osv_report(max_severity="9.8", label=""), 1, ("FAIL", "scanner-findings", True)),
-            (self.osv_report(max_severity="", label="CRITICAL"), 1, ("FAIL", "scanner-findings", True)),
-            (self.osv_report(events=unfixed), 1, ("PASS", None, False)),
+            (self.osv_report(max_severity="", label="CRITICAL", events=unfixed), 1, ("FAIL", "scanner-findings", True)),
+            (self.osv_report(events=unfixed), 1, ("FAIL", "scanner-findings", True)),
             (self.osv_report(max_severity="5.3", label="MODERATE"), 1, ("PASS", None, False)),
-            ({"results": []}, 0, ("PASS", None, None)),
+            ({"results": []}, 0, ("INCOMPLETE", "scanner-coverage-review-required", None)),
             ({"results": []}, 1, ("INCOMPLETE", "scanner-exit-code", None)),
             ({"results": [{"source": {"path": "/elsewhere/requirements.txt"}, "packages": []}]}, 0, ("INCOMPLETE", "scanner-report", None)),
             ({"results": "invalid"}, 0, ("INCOMPLETE", "scanner-report", None)),
@@ -1040,6 +1351,93 @@ sys.exit(1)
                     [advisory] = result["advisories"]
                     self.assertEqual((advisory["ids"], advisory["package"], advisory["version"], advisory["path"], advisory["blocking"]),
                                      ([OSV_ADVISORY["id"]], "jinja2", "2.10", "requirements.txt", expected[2]))
+
+    def test_osv_owner_acceptance_clears_only_exact_high_advisories_without_a_fix(self):
+        attempt = self.export()
+        receipt = workflow.read_json(attempt / "receipt.json")
+        unfixed = ({"introduced": "0"},)
+        accepted = frozenset({OSV_ADVISORY["id"]})
+        two_ids = self.osv_report(events=unfixed)
+        row = two_ids["results"][0]["packages"][0]
+        row["groups"][0]["ids"].append("PYSEC-2000-1")
+        row["vulnerabilities"].append({**row["vulnerabilities"][0], "id": "PYSEC-2000-1"})
+        for report, ids, expected in [
+            (self.osv_report(events=unfixed), accepted, ("PASS", False)),
+            (self.osv_report(events=unfixed), frozenset({"GHSA-0000-0000-0000"}), ("FAIL", True)),
+            (self.osv_report(max_severity="9.8", label="", events=unfixed), accepted, ("FAIL", True)),
+            (self.osv_report(max_severity="", label="CRITICAL", events=unfixed), accepted, ("FAIL", True)),
+            (self.osv_report(), accepted, ("FAIL", True)),
+            (two_ids, accepted, ("FAIL", True)),
+        ]:
+            with self.subTest(report=report, ids=ids):
+                binary = self.fake_osv(self.osv_body(report, 1))
+                with patch.object(workflow.shutil, "which", return_value=str(binary)):
+                    result = workflow.scan_export(attempt, "osv-scanner", receipt, 300, self.repo, accepted_advisories=ids)
+                [advisory] = result["advisories"]
+                self.assertEqual((result["outcome"], advisory["blocking"]), expected)
+                self.assertEqual(advisory.get("owner_accepted", False), not expected[1])
+
+    def test_high_advisory_without_fix_needs_trusted_exact_tree_acceptance(self):
+        self.enterContext(self.fake_scanners())
+        (self.repo / "uv.lock").write_text("version = 1\n")
+        self.testbed.commit("Add a dependency with a high advisory and no fix")
+        report = self.osv_report(events=({"introduced": "0"},))
+        report["results"][0]["source"]["path"] = "CLONE/uv.lock"
+        binary = self.fake_osv(self.osv_body(report, 1))
+
+        def export(*expected):
+            with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}), \
+                    patch.object(rc, "verify", side_effect=verified), redirect_stderr(io.StringIO()):
+                return self.assert_status(self.cli("export", "--verify"), *expected)
+
+        def accept(tree, advisories=(OSV_ADVISORY["id"],), trusted=True):
+            self.testbed.denylist.write_text(json.dumps({"terms": ["HiddenPerson"], "advisory_acceptance": {
+                "export_tree": tree, "advisories": list(advisories)}}))
+            if trusted:
+                self.reference.write_text(rc.sha256(self.testbed.denylist.read_bytes()) + "\n")
+
+        self.assert_status(self.cli("plan", "--scanner", "gitleaks", "--scanner", "osv-scanner"), "PASS")
+        export("FAIL", "scanner-not-pass")
+        tree = workflow.read_json(workflow.export_attempt(self.run) / "receipt.json")["export_tree"]
+        accept("0" * 40)
+        export("FAIL", "scanner-not-pass")
+        accept(tree, ("GHSA-0000-0000-0000",))
+        export("FAIL", "scanner-not-pass")
+        accept(tree, trusted=False)
+        export("INCOMPLETE", "denylist-not-reference")
+        accept(tree, ())
+        export("INCOMPLETE", "advisory-acceptance-invalid")
+        real_acceptance = workflow.owner_advisory_acceptance
+
+        def revoke_during_scan(*args):
+            accepted = real_acceptance(*args)
+            accept("0" * 40)
+            return accepted
+
+        accept(tree)
+        with patch.object(workflow, "owner_advisory_acceptance", side_effect=revoke_during_scan):
+            export("INCOMPLETE", "denylist-changed")
+        accept(tree)
+        export("PASS")
+        [advisory] = next(r for r in workflow.read_json(workflow.export_attempt(self.run) / "scanners.json")
+                          if r["name"] == "osv-scanner")["advisories"]
+        self.assertEqual((advisory["blocking"], advisory["owner_accepted"]), (False, True))
+        accepted = self.testbed.denylist.read_bytes()
+        accept("0" * 40)
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "advisory-acceptance-stale")
+        self.testbed.denylist.write_bytes(accepted)
+        self.reference.write_text(rc.sha256(accepted) + "\n")
+
+        def revoke_during_approve(target):
+            accept("0" * 40)
+            return True
+
+        with patch.object(workflow, "owner_allows_public", side_effect=revoke_during_approve):
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "denylist-changed")
+        self.assertFalse((self.run / "approval.json").exists())
+        self.testbed.denylist.write_bytes(accepted)
+        self.reference.write_text(rc.sha256(accepted) + "\n")
+        self.assert_status(self.cli("approve", *self.target_flags()), "PASS")
 
     def test_osv_scanner_missing_tool_or_database_is_incomplete(self):
         attempt = self.export()
@@ -1063,11 +1461,13 @@ sys.exit(1)
 
     @unittest.skipUnless(shutil.which("osv-scanner"), "osv-scanner is not installed")
     def test_real_osv_scanner_offline_database_blocks_pinned_vulnerable_package(self):
+        self.enterContext(self.fake_scanners())
         database = self.root / "osv-db"
         (database / "osv-scalibr/PyPI").mkdir(parents=True)
         with zipfile.ZipFile(database / "osv-scalibr/PyPI/all.zip", "w") as archive:
             archive.writestr(OSV_ADVISORY["id"] + ".json", json.dumps(OSV_ADVISORY))
-        (self.repo / "requirements.txt").write_text("jinja2==2.10\n")
+        requirements = self.repo / "requirements.txt"
+        requirements.write_text("jinja2==2.10\n")
         (self.repo / "osv-scanner.toml").write_text('[[IgnoredVulns]]\nid = "' + OSV_ADVISORY["id"] + '"\n'
                                                     '[[PackageOverrides]]\nname = "jinja2"\necosystem = "PyPI"\nignore = true\n')
         self.testbed.commit("Pin a package with a known advisory")
@@ -1076,22 +1476,50 @@ sys.exit(1)
             self.assert_status(self.cli("plan", "--scanner", "osv-scanner"), "PASS")
             with patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
                 exported = self.assert_status(self.cli("export", "--verify"), "FAIL")
-        self.assertEqual(exported["scanners"], [{"name": "osv-scanner", "outcome": "FAIL"}])
-        [result] = workflow.read_json(self.run / "attempts" / exported["attempt"] / "scanners.json")
+        self.assertEqual(exported["scanners"], [{"name": "bandit", "outcome": "PASS"},
+                                                {"name": "gitleaks", "outcome": "PASS"},
+                                                {"name": "osv-scanner", "outcome": "FAIL"},
+                                                {"name": "trufflehog", "outcome": "PASS"}])
+        result = next(r for r in workflow.read_json(self.run / "attempts" / exported["attempt"] / "scanners.json")
+                      if r["name"] == "osv-scanner")
         self.assertEqual((result["database"], [a["ids"] for a in result["advisories"] if a["blocking"]]),
                          ("offline", [[OSV_ADVISORY["id"]]]))
         self.assertIn(OSV_ADVISORY["id"], stderr.getvalue())
         self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+        requirements.write_text("jinja2==2.10.1\n")
+        self.testbed.commit("Pin the fixed version")
+        self.enterContext(patch.dict(os.environ, {"COLDRELEASE_OSV_DB": str(database)}))
+        self.assert_status(self.cli("plan", run="clean"), "PASS")
+        with patch.object(rc, "verify", side_effect=verified):
+            clean_export = self.assert_status(self.cli("export", "--verify", run="clean"), "INCOMPLETE")
+        clean_run = workflow.run_directory(self.repo, "clean")
+        clean_report = workflow.read_json(clean_run / clean_export["report"])
+        self.assertEqual(clean_report["manifests_without_lockfiles"], ["requirements.txt"])
+        clean = next(r for r in clean_report["scanners"] if r["name"] == "osv-scanner")
+        self.assertEqual((clean["coverage"], clean["reason"]), ("incomplete", "dependency-lock-missing"))
+        (self.repo / "uv.lock").write_text('version = 1\nrequires-python = ">=3.10"\n\n[[package]]\n'
+                                          'name = "jinja2"\nversion = "2.10.1"\n'
+                                          'source = {registry = "https://pypi.org/simple"}\n')
+        self.testbed.commit("Lock the fixed dependency")
+        locked = self.export(("osv-scanner",), run="locked", fake=False)
+        scan = next(r for r in workflow.read_json(locked / "scanners.json") if r["name"] == "osv-scanner")
+        self.assertEqual((scan["coverage"], scan["advisories"]), ("covered", []))
 
-    def fake_bandit(self, report, code, version="1.9.4"):
-        binary = self.root / "bandit"
+    def fake_bandit(self, report, code, version="1.9.4", *, binary=None):
+        binary = binary or self.root / "bandit"
         binary.write_text('#!' + sys.executable + '\nimport json, pathlib, sys\nargs = sys.argv[1:]\n'
                           'if args == ["--version"]:\n print("bandit ' + version + '\\n  python version = 3"); sys.exit(0)\n'
                           'if args == ["--help"]:\n print("--recursive --ini --ignore-nosec --quiet --format --output"); sys.exit(0)\n'
                           'assert "--ignore-nosec" in args and "--recursive" in args\n'
                           'assert pathlib.Path(args[args.index("--ini") + 1]).read_text() == "[bandit]\\n"\n'
                           'output, clone = pathlib.Path(args[args.index("--output") + 1]), args[-1]\n'
-                          'output.write_text(' + repr(report if isinstance(report, str) else json.dumps(report)) + '.replace("CLONE", clone))\n'
+                          'raw = ' + repr(report if isinstance(report, str) else json.dumps(report)) + '.replace("CLONE", clone)\n'
+                          'try:\n'
+                          ' data = json.loads(raw)\n'
+                          ' data.setdefault("metrics", {"_totals": {}, **{str(p): {} for p in pathlib.Path(clone).rglob("*.py")}})\n'
+                          ' raw = json.dumps(data)\n'
+                          'except ValueError: pass\n'
+                          'output.write_text(raw)\n'
                           'sys.exit(' + str(code) + ')\n')
         binary.chmod(0o700)
         return binary
@@ -1105,11 +1533,48 @@ sys.exit(1)
         real = shutil.which
         return patch.object(workflow.shutil, "which", side_effect=lambda name, *a, **k: str(binary) if name == "bandit" else real(name, *a, **k))
 
-    def test_bandit_findings_are_recorded_report_only(self):
+    def test_high_risk_bandit_blocks_approval_until_exact_review(self):
+        app = self.repo / "app.py"
+        app.write_text("print('synthetic fixture')\n" * 8)
+        self.testbed.commit("Add Bandit fixture")
+        bandit = self.fake_bandit(self.bandit_report(), 1)
+        with self.fake_scanners(), self.which_bandit(bandit), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan", "--scanner", "bandit", "--scanner", "gitleaks"), "PASS")
+            initial = self.cli("export", "--verify")
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "bandit-b602")
+            self.assertFalse((self.run / "approval.json").exists())
+            self.assertFalse((self.run / "release.git").exists())
+            self.assertEqual(initial[1]["outstanding_findings"], 1)
+            self.assert_status(initial, "FAIL")
+
+            reviewed = self.assert_status(self.review("a\nVerified synthetic false positive.\n")[:2], "PASS")
+            self.assertEqual(reviewed["decisions"], {"approve": 1})
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+
+            self.fake_bandit(self.bandit_report(code="changed reported expression"), 1)
+            self.assert_status(self.cli("export", "--verify"), "FAIL")
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "bandit-b602")
+
+            self.fake_bandit(self.bandit_report(), 1)
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+            app.write_text(app.read_text() + "\n")
+            self.testbed.commit("Change Bandit fixture bytes")
+            self.assert_status(self.cli("export", "--verify"), "FAIL")
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "bandit-b602")
+
+            self.assert_status(self.review("a\nVerified updated synthetic false positive.\n")[:2], "PASS")
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+            self.prepare()
+
+    def test_bandit_validates_reports_and_classifies_findings(self):
+        (self.repo / "app.py").write_text("print('synthetic fixture')\n" * 8)
+        self.testbed.commit("Add Bandit fixture")
         attempt = self.export()
         receipt = workflow.read_json(attempt / "receipt.json")
         for report, code, expected in [
-            (self.bandit_report(), 1, ("PASS", None, 1)),
+            (self.bandit_report(), 1, ("FAIL", "scanner-findings", 1)),
+            (self.bandit_report(issue_severity="LOW"), 1, ("PASS", None, 1)),
+            (self.bandit_report(issue_confidence="LOW"), 1, ("PASS", None, 1)),
             ({"errors": [], "results": []}, 0, ("PASS", None, 0)),
             ({"errors": [], "results": []}, 1, ("INCOMPLETE", "scanner-exit-code", None)),
             ({"errors": [{"filename": "CLONE/py2.py", "reason": "syntax error"}], "results": []}, 0, ("INCOMPLETE", "scanner-error", None)),
@@ -1121,6 +1586,7 @@ sys.exit(1)
             ("not json", 0, ("INCOMPLETE", "scanner-report", None)),
             ({"results": []}, 0, ("INCOMPLETE", "scanner-report", None)),
             ({"errors": [], "results": "invalid"}, 0, ("INCOMPLETE", "scanner-report", None)),
+            ({"errors": [], "results": [], "metrics": None}, 0, ("INCOMPLETE", "scanner-report", None)),
         ]:
             with self.subTest(expected=expected, report=report), self.which_bandit(self.fake_bandit(report, code)):
                 result = workflow.scan_export(attempt, "bandit", receipt, 300, self.repo)
@@ -1137,19 +1603,65 @@ sys.exit(1)
         with patch.object(workflow.shutil, "which", return_value=None):
             self.assertEqual(workflow.scan_export(attempt, "bandit", receipt, 300, self.repo)["reason"], "scanner-missing")
 
-    def test_export_with_bandit_reports_findings_and_still_approves(self):
+    def test_export_with_bandit_reports_advisories_and_still_approves(self):
+        (self.repo / "app.py").write_text("print('synthetic fixture')\n" * 8)
+        self.testbed.commit("Add Bandit fixture")
         stderr = io.StringIO()
-        with self.fake_gitleaks(), self.which_bandit(self.fake_bandit(self.bandit_report(), 1)), redirect_stderr(stderr):
+        with self.fake_scanners(), self.which_bandit(self.fake_bandit(self.bandit_report(issue_severity="LOW"), 1)), redirect_stderr(stderr):
             attempt = self.export(("bandit", "gitleaks"), fake=False)
-        self.assertIn("appsec: bandit reported 1 findings in @export (B602); report only", stderr.getvalue())
+        self.assertIn("appsec: Bandit findings in @export (B602)", stderr.getvalue())
         [result] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "bandit"]
         self.assertEqual((result["outcome"], [f["test_id"] for f in result["findings"]]), ("PASS", ["B602"]))
         appsec = next(c for c in workflow.read_json(attempt / "report.json")["coverage"]["categories"]
                       if c["category"] == "application security")
-        self.assertEqual(appsec["status"], "run after this report")
+        self.assertEqual(appsec["status"], "checked")
         self.prepare()
         [binding] = [b for b in workflow.read_json(self.run / "approval.json")["scanners"] if b["name"] == "bandit"]
         self.assertEqual(binding["result_sha256"], rc.sha256(rc.canonical_json(result)))
+
+    def test_export_reports_incomplete_bandit_coverage_when_python_files_were_not_scanned(self):
+        self.assert_status(self.cli("plan"), "PASS")
+        with patch.object(rc, "verify", side_effect=verified):
+            check = self.assert_status(self.cli("check", "--verify"), "PASS")
+        check_report = workflow.read_json(self.run / check["report"])
+        appsec = next(c for c in check_report["coverage"]["categories"] if c["category"] == "application security")
+        self.assertEqual(appsec["status"], "not run")
+        report = {"errors": [], "results": [], "metrics": {"_totals": {}}}
+        with self.which_bandit(self.fake_bandit(report, 0)), patch.object(rc, "verify", side_effect=verified):
+            export = self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
+        export_report = workflow.read_json(self.run / export["report"])
+        appsec = next(c for c in export_report["coverage"]["categories"] if c["category"] == "application security")
+        self.assertEqual(appsec["status"], "incomplete")
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "coverage-required")
+
+    def test_opengrep_classifies_findings_and_rejects_incomplete_reports(self):
+        (self.repo / "app.js").write_text("export const read = req => eval(req.query.x);\n")
+        self.testbed.commit("Add JavaScript scanner fixture")
+        attempt = self.export()
+        receipt = workflow.read_json(attempt / "receipt.json")
+        binary = self.root / "opengrep"
+        for severity, path, errors, expected in [
+            ("ERROR", "app.js", [], ("FAIL", "scanner-findings")),
+            ("WARNING", "app.js", [], ("PASS", None)),
+            ("UNKNOWN", "app.js", [], ("INCOMPLETE", "scanner-report")),
+            ("ERROR", "../outside.js", [], ("INCOMPLETE", "scanner-report")),
+            ("ERROR", "app.js", [{"type": "ParseError"}], ("INCOMPLETE", "scanner-error")),
+        ]:
+            row = {"check_id": "javascript-dynamic-eval", "path": path, "start": {"line": 1, "col": 28},
+                   "extra": {"severity": severity, "message": "private scanner output"}}
+            report = {"results": [row], "errors": errors, "paths": {"scanned": ["app.js"]}}
+            binary.write_text("#!" + sys.executable + "\nimport pathlib, sys\n"
+                              'if sys.argv[1:] == ["--version"]:\n print("1.33.1"); sys.exit(0)\n'
+                              'pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text('
+                              + repr(json.dumps(report)) + ")\nsys.exit(1)\n")
+            binary.chmod(0o700)
+            with self.subTest(severity=severity, path=path, errors=errors), patch.object(workflow.shutil, "which", return_value=str(binary)):
+                result = workflow.scan_export(attempt, "opengrep", receipt, 60, self.repo)
+                self.assertEqual((result["outcome"], result.get("reason")), expected, result)
+                if expected[0] != "INCOMPLETE":
+                    self.assertEqual(result["findings"], [{"rule_id": "javascript-dynamic-eval", "path": "app.js",
+                                                           "line": 1, "severity": severity}])
+                self.assertNotIn("private scanner output", json.dumps(result))
 
     @unittest.skipUnless(shutil.which("bandit"), "bandit is not installed")
     def test_real_bandit_reports_insecure_patterns_despite_suppressions(self):
@@ -1161,18 +1673,19 @@ sys.exit(1)
         (self.repo / ".bandit").write_text("[bandit]\nskips = B602,B501\n")
         self.testbed.commit("Add insecure patterns")
         stderr = io.StringIO()
-        self.assert_status(self.cli("plan", "--scanner", "bandit"), "PASS")
-        with patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
-            exported = self.assert_status(self.cli("export", "--verify"), "PASS")
-        self.assertEqual(exported["scanners"], [{"name": "bandit", "outcome": "PASS"}])
+        with self.which_bandit(REAL_BANDIT), patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
+            self.assert_status(self.cli("plan", "--scanner", "bandit", "--scanner", "gitleaks"), "PASS")
+            exported = self.assert_status(self.cli("export", "--verify"), "FAIL")
+        self.assertEqual(exported["scanners"], [{"name": "bandit", "outcome": "FAIL"}, {"name": "gitleaks", "outcome": "PASS"},
+                                                {"name": "trufflehog", "outcome": "PASS"}])
         attempt = self.run / "attempts" / exported["attempt"]
         self.assertTrue((attempt / "export" / ".bandit").is_file())
-        [result] = workflow.read_json(attempt / "scanners.json")
+        [result] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "bandit"]
         found = {(f["test_id"], f["path"], f["line"], f["severity"]) for f in result["findings"]}
         self.assertLessEqual({("B602", "app.py", 8, "HIGH"), ("B501", "app.py", 12, "HIGH")}, found)
         self.assertIn("B501", stderr.getvalue())
         self.assertIn("B602", stderr.getvalue())
-        self.prepare()
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "bandit-b501")
 
     def test_record_edits_and_remote_alias_changes_are_rejected(self):
         self.export()
@@ -1184,7 +1697,7 @@ sys.exit(1)
             record = json.loads(raw)
             record["scanners"] = [{"name": "gitleaks", "result_sha256": "a" * 64}]
             approval.write_text(json.dumps(record))
-            self.assert_status(self.cli("publish", *self.target_flags()), "INCOMPLETE", "approval-scanners")
+            self.assert_status(self.cli("publish", *self.target_flags()), "INCOMPLETE", "scanner-selection")
         finally:
             approval.write_bytes(raw)
         self.testbed.git("remote", "add", "public", str(self.remote))
@@ -1247,6 +1760,7 @@ sys.exit(1)
         self.assertEqual(json.loads(process.stdout)["outcome"], "PASS")
 
     def test_dependency_triage_clears_preflight_and_carries_to_next_plan(self):
+        self.fake_dependencies("package-lock.json")
         package = {"name": "testbed", "version": "1.0.0", "license": "MIT", "dependencies": {"example": "^1.0.0"}}
         lock = {"lockfileVersion": 3, "name": "testbed", "version": "1.0.0", "packages": {
             "": package, "node_modules/example": {"version": "1.0.0", "license": "MIT",
@@ -1294,6 +1808,31 @@ sys.exit(1)
         result = self.assert_status(self.cli("plan"), "PASS")
         self.assertIn("README.md", result["allowlist_diff"]["added"])
         self.assertEqual(workflow.read_json(self.run / "triage.json"), [])
+
+    def test_local_source_destinations_are_refused_before_staging(self):
+        self.enterContext(patch.object(workflow.GITHUB, "gh", side_effect=AssertionError("Unexpected GitHub lookup")))
+        source_push = self.root / "source with spaces.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(source_push)], check=True, capture_output=True)
+        alias = self.root / "source-alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        linked = self.root / "linked"
+        self.testbed.git("worktree", "add", "--detach", str(linked), "HEAD")
+        self.testbed.git("remote", "add", "origin", "https://github.com/Example/Project.git")
+        self.testbed.git("remote", "set-url", "--push", "origin", str(source_push))
+        self.testbed.git("remote", "set-url", "--add", "--push", "origin", "ssh://git@github.com/Example/Push.git")
+        self.testbed.git("remote", "add", "upstream", "ssh://git@ssh.github.com:443/Example/Upstream.git")
+        self.testbed.git("config", "branch.main.remote", "upstream")
+        self.testbed.git("remote", "add", "public", str(self.remote))
+        self.export()
+        for target in (".", ".git", alias.as_uri(), str(linked), str(source_push), source_push.as_uri(),
+                       str(source_push.with_suffix("")), "git@github.com:example/project",
+                       "https://github.com/example/push", "https://github.com/example/upstream"):
+            with self.subTest(target=target):
+                self.assert_status(self.cli("approve", *self.target_flags(target)), "INCOMPLETE", "target-is-source")
+                self.assertFalse((self.run / "approval.json").exists())
+                self.assertFalse((self.run / "release.git").exists())
+        self.assert_status(self.cli("approve", *self.target_flags("public")), "PASS")
+        self.assertTrue((self.run / "release.git").is_dir())
 
     def test_source_url_rewrite_cannot_split_destination_lookup_and_push(self):
         attempt = self.export()
@@ -1356,7 +1895,7 @@ sys.exit(1)
         runs = home / ".local/state/coldrelease/runs"
         self.assertEqual(run.parent.parent, runs)
         self.assertTrue(run.parent.name.startswith("repo-"))
-        self.assertEqual([p.name for p in run.iterdir()][0][:10], "preflight-")
+        self.assertTrue(any(p.match("preflight-*.json") for p in run.iterdir()))
         for folder in (run, run.parent, runs, runs.parent):
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
         self.assertFalse((self.repo / ".coldrelease").exists())
@@ -1379,15 +1918,40 @@ sys.exit(1)
         legacy = self.repo / ".coldrelease/runs/first"
         legacy.parent.mkdir(parents=True)
         self.run.rename(legacy)
-        self.assertEqual(workflow.run_directory(self.repo, "first"), legacy)
-        with patch.object(rc, "verify", side_effect=verified):
-            exported = self.assert_status(self.cli("export", "--verify"), "PASS")
-        self.assertTrue((legacy / "attempts" / exported["attempt"] / "receipt.json").is_file())
+        self.assertEqual(workflow.run_directory(self.repo, "first", read_only=True), legacy)
+        status = self.assert_status(self.cli("status", "--json"), "PASS")
+        self.assertEqual((status["state"], status["has_plan"]), ("legacy-read-only", True))
         (self.repo / "NEW.md").write_text("New public file\n")
         self.testbed.commit("Add a file")
         planned = self.assert_status(self.cli("plan", run="second"), "PASS")
         self.assertEqual(planned["allowlist_diff"], {"added": ["NEW.md"], "removed": []})
         self.assertFalse(workflow.run_directory(self.repo, "second").is_relative_to(self.repo))
+
+    def test_legacy_source_run_refuses_writes_until_state_is_external(self):
+        self.assert_status(self.cli("plan"), "PASS")
+        legacy = self.repo / ".coldrelease/runs/first"
+        legacy.parent.mkdir(parents=True)
+        self.run.rename(legacy)
+
+        def snapshot():
+            return {p.relative_to(legacy): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in (legacy, *legacy.rglob("*"))}
+
+        before = snapshot()
+        for command in ("preflight", "plan", "check", "export", "review", "approve", "publish",
+                        "ship", "confirm-public", "prune", "sanitize", "release"):
+            with self.subTest(command=command), patch.object(rc, "verify", side_effect=verified):
+                flags = ["--keep", "0"] if command == "prune" else []
+                result = self.cli(command, *self.target_flags(), *flags)
+                self.assertTrue(snapshot() == before, "legacy run changed")
+                self.assert_status(result, "INCOMPLETE", "run-state-inside-source")
+                self.assertFalse(self.run.exists())
+
+        shutil.copytree(legacy, self.run)
+        with patch.object(rc, "verify", side_effect=verified):
+            exported = self.assert_status(self.cli("export", "--verify"), "PASS")
+        self.assertTrue((self.run / "attempts" / exported["attempt"] / "receipt.json").is_file())
+        self.assertEqual(snapshot(), before)
 
     def test_prune_removes_only_unbound_attempts_of_one_run(self):
         with patch.object(rc, "verify", side_effect=verified), patch.object(workflow, "scan_export", side_effect=self.passing_scan):

@@ -5,6 +5,6 @@ body:
     id: reproduce
     attributes:
       label: Synthetic reproduction, expected result and actual result
-      description: Use fake data. Do not attach private reports or matched values.
+      description: Use synthetic data. Do not attach private reports or matched values.
     validations:
       required: true

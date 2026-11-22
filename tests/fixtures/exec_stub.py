@@ -198,7 +198,7 @@ def version(_args):
 
 
 def parser():
-    top = argparse.ArgumentParser(prog='exec_fake.py', description=f'Fake {INTERFACE} backend for consumer tests.')
+    top = argparse.ArgumentParser(prog='exec_stub.py', description=f'Fake {INTERFACE} backend for consumer tests.')
     sub = top.add_subparsers(dest='cmd', required=True)
     sub.add_parser('version').set_defaults(run=version)
     p = sub.add_parser('submit')

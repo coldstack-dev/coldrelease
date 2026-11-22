@@ -1,5 +1,6 @@
 """Synthetic boundary, report, history and real-CLI privacy regressions."""
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -117,6 +118,54 @@ class PrivacyIntegrationTests(unittest.TestCase):
         self.testbed.setUp()
         self.addCleanup(self.testbed.doCleanups)
         self.testbed.denylist.write_text(json.dumps(["larch"]))
+
+    def test_source_reports_redact_identities_derived_from_history(self):
+        testbed = self.testbed
+        author = "Ilex Quill"
+        email = "ilex.quill" + "@example.invalid"
+        username = "quill-sable"
+        testbed.git("config", "user.name", author)
+        testbed.git("config", "user.email", email)
+        private_file = author + ".txt"
+        (testbed.repo / private_file).write_text("larch\n")
+        (testbed.repo / "notes.txt").write_text("Saved under /home/" + username + "/notes\n")
+        excluded = username + "-excluded.txt"
+        (testbed.repo / excluded).write_text("Local notes\n")
+        reviewed_file = author + "-approved.txt"
+        (testbed.repo / reviewed_file).write_text("larch\n")
+        testbed.manifest["exclude"] = [excluded]
+        testbed.manifest["approvals"] = [{"scope": "tree", "kind": "denylist", "path": reviewed_file,
+                                         "fingerprint": rc.fingerprint("larch"), "reason": "Reviewed by " + author}]
+        (testbed.repo / "release-check.json").write_text(json.dumps(testbed.manifest))
+        testbed.commit("Add synthetic records")
+        testbed.git("branch", username)
+        testbed.git("tag", email)
+        repo = testbed.repo.rename(testbed.root / author)
+        reports = testbed.root / username / "reports"
+        result = subprocess.run([sys.executable, rc.__file__, str(repo), "--denylist", str(testbed.denylist),
+                                 "--scrub-plan"], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "COLDRELEASE_REPORTS": str(reports)})
+        self.assertEqual(result.returncode, 1)
+        summary = json.loads(result.stdout.splitlines()[0])
+        locator = summary["report"]
+        path = reports / locator
+        report_json = path.read_text()
+        markdown = path.with_suffix(".md").read_text()
+        for surface, output in (("stdout", result.stdout), ("stderr", result.stderr), ("JSON", report_json),
+                                ("Markdown", markdown), ("locator", locator)):
+            for identity in (author, email, username):
+                self.assertFalse(identity.casefold() in output.casefold(), f"Identity leaked in {surface}")
+        report = json.loads(report_json)
+        self.assertEqual(report["coverage"]["excluded_paths"]["manifest"], ["[path-" + rc.fingerprint(excluded) + "]"])
+        self.assertEqual(report["scrub_plan"]["drop_files"], ["[path-" + rc.fingerprint(excluded) + "]"])
+        self.assertEqual(report["counts"], summary["counts"])
+        finding = next(f for f in report["scrub_plan"]["replace_or_remove"] if f["kind"] == "denylist")
+        self.assertEqual(finding["path"], "[path-" + rc.fingerprint(private_file) + "]")
+        self.assertEqual(finding["fingerprint"], rc.fingerprint("larch"))
+        self.assertIn(finding["fingerprint"], markdown)
+        approved = next(f for f in report["findings"] if f["scope"] == "tree" and f["reviewed"])
+        self.assertEqual(approved["path"], "[path-" + rc.fingerprint(reviewed_file) + "]")
+        self.assertEqual(approved["fingerprint"], rc.fingerprint("larch"))
 
     def cli(self, *args):
         testbed = self.testbed

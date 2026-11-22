@@ -83,6 +83,14 @@ class PersonalReviewTests(unittest.TestCase):
         self.assertTrue(all(f['reviewed'] for f in scanner.findings if f['category'] == 'personal'))
         self.assertFalse(any(f['reviewed'] for f in scan(raw + b'HiddenPerson2\n', good, terms=['HiddenPerson2']).findings))
 
+    def test_metadata_review_leaves_the_same_term_in_prose_blocking(self):
+        term = 'ProjectTag'
+        raw = b'ProjectTag = "demo"\n# Contact ProjectTag privately.\n'
+        first, _ = findings(scan(raw, terms=[term]), 'denylist')
+        approval = approval_for(first)
+        rows = findings(scan(raw, [approval], terms=[term]), 'denylist')
+        self.assertEqual([(row['line'], row['reviewed']) for row in rows], [(1, True), (2, False)])
+
     def test_media_review_needs_reason_and_exact_bytes(self):
         raw = b'\x89PNG\r\n\x1a\n\0example'
         first = scan(raw, path='image.png')

@@ -41,7 +41,7 @@ class InvalidArgumentsTests(unittest.TestCase):
             with self.subTest(command=command):
                 result = self.run_cli(
                     [command, "/tmp"],
-                    "unknown command; use one of: preflight, plan, check, export, approve, publish, ship, status, confirm-public, prune, review, sanitize, release, survey",
+                    "unknown command; use one of: preflight, plan, check, export, approve, publish, ship, status, confirm-public, make-public, prune, review, sanitize, release, survey",
                     script="release_workflow.py",
                 )
                 self.assertNotIn(command, result.stdout + result.stderr)

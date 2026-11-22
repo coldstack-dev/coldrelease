@@ -17,10 +17,10 @@ class SourceIdentityTermTests(unittest.TestCase):
     def commit_as(self, name, email, message):
         self.testbed.git("-c", "user.name=" + name, "-c", "user.email=" + email, "commit", "-q", "--allow-empty", "-m", message)
 
-    def export(self):
+    def export(self, *options):
         testbed = self.testbed
         result = subprocess.run([sys.executable, rc.__file__, str(testbed.repo), "--denylist", str(testbed.denylist),
-                                 "--reports", str(testbed.root / "reports"), "--export", str(testbed.root / "export")],
+                                 "--reports", str(testbed.root / "reports"), "--export", str(testbed.root / "export"), *options],
                                 capture_output=True, text=True, timeout=120)
         report_path = testbed.root / "reports" / json.loads(result.stdout.splitlines()[0])["report"]
         reports = report_path.read_text() + report_path.with_suffix(".md").read_text()
@@ -84,6 +84,29 @@ class SourceIdentityTermTests(unittest.TestCase):
         result, export_report, _ = self.export()
         self.assertEqual(self.denylist_paths(export_report), [])
         self.assertNotIn("personal", export_report["counts"], result.stdout + result.stderr)
+
+    def test_nested_sandbox_components_do_not_block_clean_export(self):
+        note = self.testbed.repo / "notes.txt"
+        note.write_text(
+            'TMPDIR="$root' + '/home/' + 'tmp"\n'
+            'CACHE="${root}' + '/home/' + 'cache"\n'
+            'CONFIG="/srv/sandbox' + '/home/' + 'config"\n'
+        )
+        self.testbed.commit("Sandbox layout")
+        self.testbed.git("rm", "-q", "--", "notes.txt")
+        self.testbed.git("commit", "-q", "-m", "Drop notes")
+        readme = self.testbed.repo / "README.md"
+        readme.write_text(readme.read_text() + "Set config and cache in tmp.\n")
+        self.testbed.commit("Document settings")
+
+        result, export_report, _ = self.export("--verify")
+        self.assertEqual(self.denylist_paths(export_report), [])
+        self.assertEqual(export_report["outcome"], "PASS", result.stdout + result.stderr)
+        self.assertIn("personal: home-path in notes.txt", result.stderr)
+
+        note.write_text('Built in "/home/' + 'config" and "/srv/sandbox' + '/home/' + 'zorvek".\n')
+        self.testbed.commit("Record build homes")
+        self.assertTrue({"config", "zorvek"} <= set(rc.source_identity_terms(self.testbed.repo)))
 
 
 if __name__ == "__main__":

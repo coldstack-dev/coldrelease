@@ -364,6 +364,144 @@ class AuditTests(unittest.TestCase):
         report = json.loads(sorted((self.root / "reports").rglob("report.json"))[-1].read_text())
         self.assertTrue(any(f["kind"] == "historical-attribution-changed" for f in report["export"]["findings"]))
 
+    def test_export_preserves_historical_licence_holders(self):
+        for filename, header, holder in (
+            ("LICENSE", "Copyright (c) 2019 ", "Original Holder"),
+            ("docs/COPYING", "Portions Copyright (c) 2019-present\n  ", "Original Holder, Inc."),
+        ):
+            with self.subTest(path=filename):
+                path = self.repo / filename
+                path.parent.mkdir(exist_ok=True)
+                original = path.read_text() if path.exists() else "BSD License\n"
+                notice = f"{header}{holder}\n"
+                heading, rest = original.split("\n", 1)
+                historical = heading + "\n\n" + notice + rest.lstrip("\n")
+                path.write_text(historical)
+                self.commit(f"Record holder in {filename}")
+                updated_header = header.replace("2019-present", "2021-24").replace("2019", "2020-2022, 2024")
+                year_only = historical.replace(header, updated_header, 1)
+                path.write_text(year_only)
+                code, out, err = self.run_cli("--verify", "--export", str(self.root / f"{path.name}-years"))
+                self.assertEqual(code, 0, out + err)
+                for index, candidate in enumerate((historical.replace(holder, "Different Holder"),
+                                                   historical.replace(notice, ""))):
+                    with self.subTest(edit=index):
+                        path.write_text(candidate)
+                        code, out, err = self.run_cli("--verify", "--export", str(self.root / f"{path.name}-changed-{index}"))
+                        self.assertEqual(code, 1, out + err)
+                        report = json.loads(sorted((self.root / "reports").rglob("report.json"))[-1].read_text())
+                        self.assertFalse(report["export"]["ready"])
+                        self.assertIn(("historical-attribution-changed", filename),
+                                      {(f["kind"], f["path"]) for f in report["export"]["findings"]})
+                path.write_text(year_only)
+
+    def trust_denylist(self):
+        home = self.root / "home"
+        (home / ".coldlocker").mkdir(parents=True, exist_ok=True)
+        (home / ".coldlocker/release-denylist.sha256").write_text(rc.sha256(self.denylist.read_bytes()) + "\n")
+        trusted = patch.dict(os.environ, {"HOME": str(home)})
+        trusted.start()
+        self.addCleanup(trusted.stop)
+
+    def test_export_replacing_denylisted_holder_requires_another_holder(self):
+        path = self.repo / "docs/COPYING"
+        path.parent.mkdir()
+        path.write_text("BSD License\n\nCopyright (c) 2020 HiddenPerson\n")
+        self.commit("Record a holder in COPYING")
+
+        path.write_text("BSD License\n\nCopyright (c) 2020 Public Contributor\n")
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "term-only"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+        policy = json.loads(self.denylist.read_text())
+        self.denylist.write_text(json.dumps({**policy, "owner_holders": ["hiddenperson"]}))
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "untrusted"))
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("denylist-not-reference", err)
+        self.trust_denylist()
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "replacement"))
+        self.assertEqual(code, 0, out + err)
+
+        path.write_text("BSD License\n")
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "no-holder"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+    def test_export_blocks_pre_edited_third_party_holder_matching_a_denylist_term(self):
+        holder = "Acme Robotics"
+        policy = json.loads(self.denylist.read_text())
+        policy["categories"]["family"]["terms"].append(holder)
+        self.denylist.write_text(json.dumps({**policy, "owner_holders": ["HiddenPerson"]}))
+        self.trust_denylist()
+        path = self.repo / "LICENSE"
+        original = path.read_text()
+        path.write_text(original.replace("MIT License\n", f"MIT License\n\nCopyright (c) 2019 {holder}\n", 1))
+        self.commit("Vendor a third-party licence")
+        path.write_text(original)
+        self.commit("Pre-edit the licence before release")
+
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "pre-edited"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+    def test_owner_holders_must_be_names(self):
+        self.denylist.write_text(json.dumps({"terms": ["HiddenPerson"], "owner_holders": "HiddenPerson"}))
+        with self.assertRaises(rc.AuditError):
+            rc.load_owner_holders(self.denylist)
+
+    def test_unrecognized_binary_and_exif_image_fail_closed_until_exactly_reviewed(self):
+        from test_metadata_scan import jpeg, tiff
+        (self.repo / "assets").mkdir()
+        (self.repo / "assets/tool.bin").write_bytes(b"\x7fSYN\0\x01\x02synthetic payload\0")
+        (self.repo / "assets/photo.jpg").write_bytes(jpeg(tiff({0x0131: "Editor 1.0"}, gps=True)))
+        self.commit("Add an unrecognized binary and an EXIF photo")
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "media-export"))
+        self.assertEqual(code, 1, out + err)
+        report = json.loads(sorted((self.root / "reports").rglob("report.json"))[-1].read_text())
+        blocking = [f for f in report["export"]["findings"] + report["findings"]
+                    if f["category"] == "media" and not f["reviewed"]]
+        self.assertLessEqual({("binary-review", "assets/tool.bin"), ("manual-review", "assets/photo.jpg")},
+                             {(f["kind"], f["path"]) for f in report["export"]["findings"] if not f["reviewed"]})
+        approvals = [{**{k: f[k] for k in ("scope", "kind", "path", "fingerprint", "line") if k in f},
+                      **({"source_sha256": f["source_sha256"]} if "source_sha256" in f else {}),
+                      "classification": "false-positive", "reason": "Synthetic fixture reviewed byte for byte."}
+                     for f in blocking]
+        (self.repo / "release-check.json").write_text(json.dumps({**self.manifest, "approvals": approvals}))
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "reviewed-export"))
+        self.assertEqual(code, 0, out + err)
+
+    def test_export_blocks_replacing_third_party_licence_holder(self):
+        path = self.repo / "LICENSE"
+        original = path.read_text()
+        holder = "HiddenPerson Foundation"
+        notices = f"Copyright (c) 2020 HiddenPerson\nCopyright (c) 2020 {holder}\n"
+        historical = original.replace("MIT License\n", f"MIT License\n\n{notices}", 1)
+        path.write_text(historical)
+        self.git("config", "user.name", holder)
+        self.commit("Record a third-party holder")
+
+        path.write_text(historical.replace(notices, "Copyright (c) 2020 Public Contributor\n"))
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "replacement"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+    def test_export_preserves_holders_in_encoded_licences(self):
+        path = self.repo / "LICENSE"
+        original = path.read_text()
+        historical = original.replace("MIT License\n", "MIT License\n\nCopyright (c) 2019 Encoded Holder\n", 1)
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding=encoding):
+                path.write_bytes(historical.encode(encoding))
+                self.commit(f"Record a holder in {encoding}")
+                path.write_text(original)
+                code, out, err = self.run_cli("--verify", "--export", str(self.root / f"{encoding}-removed"))
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("historical-attribution-changed", err)
+                path.write_bytes(historical.replace("2019", "2024", 1).encode(encoding))
+                code, out, err = self.run_cli("--verify", "--export", str(self.root / f"{encoding}-preserved"))
+                self.assertEqual(code, 0, out + err)
+
     def test_shallow_history_blocks_coverage(self):
         shallow = self.root / "shallow"
         subprocess.run(["git", "clone", "-q", "--depth=1", self.repo.as_uri(), str(shallow)], check=True, capture_output=True)

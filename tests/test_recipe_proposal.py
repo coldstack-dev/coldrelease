@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -26,13 +27,12 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 
 class RecipeProposalTests(unittest.TestCase):
-    cli, assert_status, target_flags, push, prepare, fake_gitleaks = (
+    cli, assert_status, target_flags, push, prepare = (
         flows.WorkflowTests.cli, flows.WorkflowTests.assert_status, flows.WorkflowTests.target_flags,
-        flows.WorkflowTests.push, flows.WorkflowTests.prepare, flows.WorkflowTests.fake_gitleaks)
+        flows.WorkflowTests.push, flows.WorkflowTests.prepare)
 
     def setUp(self):
         flows.WorkflowTests.setUp(self)
-        self.enterContext(self.fake_gitleaks())
         (self.repo / "release-check.json").unlink()
 
     def project(self, readme, files):
@@ -44,17 +44,35 @@ class RecipeProposalTests(unittest.TestCase):
         self.testbed.commit("Synthetic project without a manifest")
 
     def python_project(self, readme="python -m pip install .\ntestbed-app", tests=None):
+        flows.WorkflowTests.fake_dependencies(self, "uv.lock")
         self.project(readme, {**(tests or {}),
             "testbed_backend.py": BACKEND,
+            "uv.lock": "version = 1\n",
             "pyproject.toml": '[build-system]\nrequires = []\nbuild-backend = "testbed_backend"\nbackend-path = ["."]\n\n'
                               '[project]\nname = "testbed-app"\nversion = "0.1.0"\nlicense = "MIT"\n\n'
                               '[project.scripts]\ntestbed-app = "testbed_app:main"\n'})
 
     def npm_project(self):
+        flows.WorkflowTests.fake_dependencies(self, "package-lock.json")
+        binary = self.root / "fixture-bin" / "opengrep"
+        binary.write_text('#!' + sys.executable + '\nimport json, pathlib, sys\nargs = sys.argv[1:]\n'
+                          'if args == ["--version"]:\n print("1.33.1"); sys.exit(0)\n'
+                          'pathlib.Path(args[args.index("--output") + 1]).write_text(json.dumps('
+                          '{"results": [], "errors": [], "paths": {"scanned": ["tests/run.js"]}}))\n')
+        binary.chmod(0o700)
         self.project("npm install", {
+            "package-lock.json": json.dumps({"name": "testbed-app", "version": "0.1.0", "lockfileVersion": 3,
+                                            "packages": {"": {"name": "testbed-app", "version": "0.1.0", "license": "MIT"}}}),
             "package.json": json.dumps({"name": "testbed-app", "version": "0.1.0", "license": "MIT",
                                         "scripts": {"test": "node tests/run.js"}}),
             "tests/run.js": "require('assert').strictEqual(2 + 2, 4)\n"})
+        manifest = self.root / "proposed-checks.json"
+        workflow.write_json(manifest, workflow.propose_recipe(self.repo))
+        _, preflight = self.cli("preflight", "--manifest", str(manifest))
+        finding = next(f for f in preflight["findings"] if f["kind"] == "npm-source-declarations-review")
+        workflow.write_json(self.run / "triage.json", [{**{k: finding[k] for k in ("scope", "kind", "path", "fingerprint")},
+                            "reason": "Reviewed synthetic package declarations.",
+                            "file_sha256": rc.sha256((self.repo / "package.json").read_bytes())}])
 
     def accept_and_publish(self):
         planned = self.assert_status(self.cli("plan", "--scanner", "gitleaks"), "PASS")

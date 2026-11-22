@@ -1,6 +1,11 @@
+import gzip
+import io
+import tarfile
 import unittest
+from unittest import mock
 
 import release_check as rc
+from test_archive_scan import TERM, tarred, zipped
 
 
 def outcome(path, raw, approvals=()):
@@ -112,6 +117,76 @@ class DeploymentConfigTests(unittest.TestCase):
         _, findings = outcome(path, raw)
         self.assertEqual([(f['kind'], f['line']) for f in findings], [('literal-secret', 15)])
         self.assertNotIn('hunter2', repr(findings))
+
+    def test_archive_members_at_any_depth_get_the_same_findings(self):
+        for name, (path, raw) in FAILING.items():
+            _, plain = outcome(path, raw)
+            expected = [(f['kind'], f['line']) for f in plain]
+            for archive, packed in (('bundle.zip', zipped({path: raw})), ('bundle.tgz', gzip.compress(tarred({path: raw})))):
+                with self.subTest(name, archive=archive):
+                    _, findings = outcome(archive, packed)
+                    member = archive + ('!bundle.tar!' if archive.endswith('.tgz') else '!') + path
+                    self.assertEqual([(f['kind'], f['line']) for f in findings], expected)
+                    self.assertEqual({f['path'] for f in findings}, {member})
+
+    def test_names_with_a_literal_bang_still_match(self):
+        for path, raw in (('state.tfstate!backup', b'{}\n'), ('bundle.zip', zipped({'state.tfstate!backup': b'{}\n'}))):
+            with self.subTest(path):
+                _, findings = outcome(path, raw)
+                self.assertEqual([f['kind'] for f in findings], ['deployment-state'])
+
+    def test_every_reading_of_a_bang_path_runs_its_own_rules(self):
+        path, raw = FAILING['compose-map']
+        _, plain = outcome(path, raw)
+        _, findings = outcome('prefix!.github/workflows/' + path, raw)
+        self.assertEqual([(f['kind'], f['line']) for f in findings], [(f['kind'], f['line']) for f in plain])
+
+    def test_bang_heavy_member_names_cost_two_rule_passes(self):
+        path = '!' * 500 + '/.npmrc'
+        rules = rc.Scanner.deployment_rules
+        with mock.patch.object(rc.Scanner, 'deployment_rules', autospec=True, side_effect=rules) as spy:
+            _, findings = outcome('bundle.zip', zipped({path: FAILING['npmrc'][1]}))
+        self.assertEqual(spy.call_count, 3)
+        self.assertEqual([f['kind'] for f in findings], ['registry-auth'])
+
+    def test_root_directory_entries_are_not_config_files(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for name in ('kubeconfig', '.npmrc'):
+                folder = tarfile.TarInfo(name)
+                folder.type = tarfile.DIRTYPE
+                archive.addfile(folder)
+        for path, raw in (('bundle.zip', zipped({'kubeconfig/': b'', '.npmrc/': b''})), ('bundle.tar', buffer.getvalue())):
+            with self.subTest(path):
+                self.assertEqual(outcome(path, raw)[1], [])
+
+    def test_archive_directories_skip_deployment_but_keep_name_scans(self):
+        name = TERM + '.credentials.tfstate'
+        directory = 'dirs/' + name
+        file = 'files/' + name
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            folder = tarfile.TarInfo(directory)
+            folder.type = tarfile.DIRTYPE
+            archive.addfile(folder)
+            archive.addfile(tarfile.TarInfo(file))
+        archives = (
+            ('bundle.zip', zipped({directory + '/': b'', file: b''}), directory + '/'),
+            ('bundle.tar', buffer.getvalue(), directory),
+        )
+        for path, raw, directory_member in archives:
+            with self.subTest(path):
+                scanner = rc.Scanner([TERM])
+                scanner.file(raw, 'tree', path)
+                directory_path = '[path-' + rc.fingerprint(path + '!' + directory_member) + ']'
+                file_path = '[path-' + rc.fingerprint(path + '!' + file) + ']'
+                findings = {(f['category'], f['kind'], f['path']) for f in scanner.findings}
+                self.assertIn(('personal', 'denylist', directory_path), findings)
+                self.assertIn(('secrets', 'credential-file', directory_path), findings)
+                self.assertEqual(
+                    {(kind, member) for category, kind, member in findings if category == 'deployment-config'},
+                    {('deployment-state', file_path)},
+                )
 
     def test_history_is_checked_too(self):
         scanner = rc.Scanner([])

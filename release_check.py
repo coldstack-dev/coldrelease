@@ -12,6 +12,7 @@ import fnmatch
 import gzip
 import hashlib
 import html
+from importlib import metadata
 import io
 import ipaddress
 import inspect
@@ -29,20 +30,27 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from time import monotonic_ns
 import tomllib
 import unicodedata
 import zipfile
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_RECEIPT_BYTES = 1024 * 1024
 ARCHIVE_MAX_BYTES, ARCHIVE_MAX_MEMBERS, ARCHIVE_MAX_DEPTH = 64 << 20, 10_000, 4
-MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".mp4", ".mov", ".wav", ".mp3", ".heic"}
+IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".heic"}
+MEDIA = IMAGES | {".pdf", ".mp4", ".mov", ".wav", ".mp3"}
 GENERATED = {".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"}
 ROOT_LICENSE_FILES = ("LICENSE", "LICENSE.MD", "LICENSE.TXT", "COPYING")
 ROOT_LICENSES = ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC")
-NOTICE_LICENSES = {"BSD-2-Clause", "BSD-3-Clause", "ISC"}
+NOTICE_LICENSES = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC"}
+MIT_PLACEHOLDER_HOLDERS = {
+    "copyright holder", "copyright holders", "holder", "holder name",
+    "name of copyright holder", "placeholder", "your name", "your company",
+    "your company name", "your organization", "your organization name",
+}
 REQUIRED_DOCUMENTS = ("README.md", "CONTRIBUTING.md", "SECURITY.md")
 README_HEADINGS = ("limitations", "known issues", "where it fails")
 ISSUE_TEMPLATE_DIR = ".github/ISSUE_TEMPLATE"
@@ -230,10 +238,22 @@ def positive_seconds(value: str) -> int:
     return seconds
 
 
+def print_cli_json(value, versioned):
+    print(json.dumps({**value, "schema_version": 1} if versioned else value, sort_keys=True))
+
+
 class PrivateParser(argparse.ArgumentParser):
+    def __init__(self, argv, **kwargs):
+        super().__init__(**kwargs)
+        options = argv[:argv.index("--")] if "--" in argv else argv
+        self.json_output = "--json" in options
+        self.add_argument("--json", action="store_true", help="Print one versioned JSON object")
+
     def error(self, message):
-        # argparse normally includes the offending argument, which may be a secret.
-        print('{"ready":false,"error":"invalid-arguments"}', file=sys.stderr)
+        if self.json_output:
+            print_cli_json({"outcome": "INCOMPLETE", "ready": False, "error": "invalid-arguments"}, True)
+        else:
+            print('{"ready":false,"error":"invalid-arguments"}', file=sys.stderr)
         reason = "see --help"
         fixed_messages = {
             "repository path does not exist or is not a directory",
@@ -531,9 +551,10 @@ def commit_text(raw: bytes) -> bytes:
 
 EXPORT_IDENTITY = ("Release Export", "release-export")
 GENERIC_HOME_USERS = {"user", "username", "runner", "ubuntu", "root", "admin", "shared", "guest", "home", "you", "your-name", "yourname", "example"}
+SANDBOX_HOME_COMPONENTS = {"cache", "config", "tmp"}
 
 
-def export_terms(denylist: list[str], repo: Path) -> list[str]:
+def source_identity_terms(repo: Path) -> tuple[str, ...]:
     terms = set()
     fields = git(repo, "log", "--all", "--reflog", "--format=%an%x00%ae%x00%cn%x00%ce%x00").decode("utf-8", "replace").split("\0")
     for name, email in zip(fields[0::2], fields[1::2]):
@@ -546,11 +567,18 @@ def export_terms(denylist: list[str], repo: Path) -> list[str]:
     patches = git(repo, "log", "--all", "--reflog", "-p", "-m", "--no-ext-diff", "--no-textconv", "--format=").decode("utf-8", "replace")
     for match in re.finditer(PATTERNS["home-path"], patches):
         user = re.match(r"[\w.-]*", re.split(r"[\\/]+", match.group())[-1]).group().rstrip(".")
-        if re.search(r"[^\W\d_]", user) and user.casefold() not in GENERIC_HOME_USERS:
+        folded_user = user.casefold()
+        if folded_user in SANDBOX_HOME_COMPONENTS and re.fullmatch(r"[\w.$})/\\]", patches[match.start() - 1:match.start()]):
+            continue
+        if re.search(r"[^\W\d_]", user) and folded_user not in GENERIC_HOME_USERS:
             terms.add(user)
     export_identity = {value.casefold() for value in EXPORT_IDENTITY}
+    return tuple(sorted(term for term in terms if len(term) >= 3 and "�" not in term and term.casefold() not in export_identity))
+
+
+def export_terms(denylist: list[str], repo: Path) -> list[str]:
     known = {term.casefold() for term in denylist if isinstance(term, str)}
-    return [*denylist, *sorted(term for term in terms if term.casefold() not in known and len(term) >= 3 and "�" not in term and term.casefold() not in export_identity)]
+    return [*denylist, *(term for term in source_identity_terms(repo) if term.casefold() not in known)]
 
 
 def match_path(path: str, patterns: list[str]) -> bool:
@@ -558,8 +586,9 @@ def match_path(path: str, patterns: list[str]) -> bool:
 
 
 def visible_files(repo: Path) -> tuple[set[str], set[str]]:
-    tracked = {os.fsdecode(p) for p in git(repo, "ls-files", "-z").split(b"\0") if p}
-    untracked = {os.fsdecode(p) for p in git(repo, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0") if p}
+    args = ("-c", "core.fsmonitor=false", "ls-files", "-z")
+    tracked = {os.fsdecode(p) for p in git(repo, *args).split(b"\0") if p}
+    untracked = {os.fsdecode(p) for p in git(repo, *args, "--others", "--exclude-standard").split(b"\0") if p}
     return tracked, untracked
 
 
@@ -648,18 +677,18 @@ def archive_members(kind: str, raw: bytes, path: str, budget: list[int]):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             for info in archive.infolist():
                 take(budget, info.file_size)
-                yield info.filename, b"" if info.is_dir() else archive.read(info)
+                yield info.filename, b"" if info.is_dir() else archive.read(info), info.is_dir()
     elif kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
             for member in archive:
                 take(budget, member.size if member.isfile() else 0)
-                yield member.name, archive.extractfile(member).read() if member.isfile() else member.linkname.encode("utf-8", "surrogateescape")
+                yield member.name, archive.extractfile(member).read() if member.isfile() else member.linkname.encode("utf-8", "surrogateescape"), member.isdir()
     elif kind == "gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as handle:
             data = handle.read(max(budget[0], 0) + 1)
         take(budget, len(data))
         name = path.rsplit("!", 1)[-1].rsplit("/", 1)[-1]
-        yield name[:-4] + ".tar" if name.lower().endswith(".tgz") else name[:-3] if name.lower().endswith(".gz") else "content", data
+        yield name[:-4] + ".tar" if name.lower().endswith(".tgz") else name[:-3] if name.lower().endswith(".gz") else "content", data, False
     else:
         view = memoryview(raw)
         for number, match in enumerate(re.finditer(rb"(?<!end)stream\r?\n", raw), 1):
@@ -669,7 +698,7 @@ def archive_members(kind: str, raw: bytes, path: str, budget: list[int]):
             except zlib.error:
                 continue
             take(budget, len(data))
-            yield "stream/" + str(number), data
+            yield "stream/" + str(number), data, False
 
 
 
@@ -805,15 +834,33 @@ def metadata_field(kind: bytes, data, raw: bytes, budget: list[int], fields: lis
     fields.append(key.decode("latin-1") + ": " + rest.decode("utf-8" if kind == b"iTXt" else "latin-1", "replace"))
 
 
-def metadata_text(raw: bytes, budget: list[int]) -> tuple[bytes, set[str]]:
+def metadata_format(raw: bytes) -> str | None:
+    if raw.startswith(b"\xff\xd8"):
+        return "JPEG"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if raw.startswith(b"%PDF-"):
+        return "PDF"
+    return None
+
+
+def metadata_text(raw: bytes, budget: list[int], *, decoded: set[str] | None = None) -> tuple[bytes, set[str]]:
     """Decoded author, GPS, software and creator fields that raw-byte scanning cannot read, and coverage problems."""
     fields, problems = [], set()
     try:
         for kind, data in metadata_blocks(raw):
+            before = len(fields)
             try:
                 metadata_field(kind, data, raw, budget, fields)
             except (KeyError, IndexError, ValueError, struct.error, zlib.error):
                 problems.add("metadata-unreadable")
+            if decoded is not None and len(fields) > before:
+                if kind == b"pdf":
+                    decoded.add("PDF Info strings")
+                elif kind == b"eXIf":
+                    decoded.add(f"{metadata_format(raw)} EXIF")
+                else:
+                    decoded.add(f"PNG {kind.decode('ascii')}")
     except (IndexError, ValueError, struct.error):
         problems.add("metadata-unreadable")
     except ArchiveLimit:
@@ -833,8 +880,9 @@ def strip_metadata(raw: bytes) -> bytes | None:
 
 
 class Scanner:
-    def __init__(self, terms: list, private_repos: list[str] = (), approvals: list[dict] = ()):
+    def __init__(self, terms: list, private_repos: list[str] = (), approvals: list[dict] = (), *, derived_terms: tuple[str, ...] = ()):
         self.terms = [term for term in terms if isinstance(term, str)]
+        self.derived_terms = derived_terms
         self.owner_patterns = {item["kind"]: multiline(item["pattern"]) for item in terms if isinstance(item, dict)}
         self.patterns = {**PATTERNS, **self.owner_patterns}
         self.private_repos = list(private_repos)
@@ -844,12 +892,25 @@ class Scanner:
         self.private_names = [re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", re.I) for name in sorted(names, key=len, reverse=True)]
         self.approvals = list(approvals)
         self.matched_approvals: set[int] = set()
+        self.history_approvals: list[tuple[str, dict]] = []
         self.fingerprint_upgrades: list[dict] = []
         self.findings: list[dict] = []
         self.stats = Counter()
+        self.metadata_decoded: set[str] = set()
         self.seen = set()
 
+    def contains_derived_identity(self, text: str) -> bool:
+        folded = text.casefold()
+        return any(term.casefold() in folded or re.search(re.escape(term), text, re.I) for term in self.derived_terms)
+
+    def redact_derived_path(self, path: str) -> str:
+        return "[path-" + fingerprint(path) + "]" if self.contains_derived_identity(path) else path
+
     def safe_path(self, path: str) -> str:
+        redacted = self.redact_derived_path(path)
+        return self._policy_safe_path(path) if redacted == path else redacted
+
+    def _policy_safe_path(self, path: str) -> str:
         # Paths themselves can contain private terms, emails, IPs or tokens.
         original = path
         for term in self.terms:
@@ -868,6 +929,9 @@ class Scanner:
 
     def add(self, scope: str, category: str, kind: str, path: str, line: int = 0, value: str | bytes = b"", term_index: int | None = None, object_id: str | None = None, details: dict | None = None, source_sha256: str | None = None, column: int | None = None, legacy_value: str | bytes | None = None):
         item = {"scope": scope, "category": category, "kind": kind, "path": self.safe_path(path), "line": line, "fingerprint": fingerprint(value)}
+        approval_paths = (item["path"],)
+        if self.derived_terms and item["path"].startswith("[path-"):
+            approval_paths += (self._policy_safe_path(path),)
         if source_sha256 is not None:
             item["source_sha256"] = source_sha256
         if column is not None:
@@ -885,14 +949,22 @@ class Scanner:
         approved = False
         matched_legacy = matched_current = False
         reviewable_secret = category == "secrets" and kind in {"entropy", "assigned-secret", "credential-url"} and source_sha256 is not None
+        reviewable_appsec = (scope == "export" and category == "application security"
+                             and kind.startswith(("bandit-", "opengrep-")) and source_sha256 is not None)
         needs_reason = licence_review or kind == "denylist" or reviewable_secret
         reviewed_by = None
-        for approval_index, approval in enumerate(self.approvals):
-            exact = all(approval.get(k) == item[k] for k in ("scope", "kind", "path", "fingerprint"))
+        published_review = None
+        head_approved = False
+        inherited = [(commit, approval) for commit, approval in self.history_approvals if scope == "history" and category != "secrets"]
+        for approval_index, (commit, approval) in [*((i, (None, a)) for i, a in enumerate(self.approvals)), *((None, pair) for pair in inherited)]:
+            location_matches = approval.get("path") in approval_paths and all(approval.get(k) == item[k] for k in ("scope", "kind"))
+            exact = location_matches and approval.get("fingerprint") == item["fingerprint"]
             legacy_match = False
             if not exact and legacy_value is not None:
-                exact = legacy_match = all(approval.get(k) == item[k] for k in ("scope", "kind", "path")) and approval.get("fingerprint") == fingerprint(legacy_value)
-            review = reviewable_secret or category in {"personal", "media"} and "classification" in approval
+                exact = legacy_match = location_matches and approval.get("fingerprint") == fingerprint(legacy_value)
+            if not exact:
+                continue
+            review = reviewable_secret or reviewable_appsec or category in {"personal", "media"} and "classification" in approval
             reason = approval.get("reason")
             valid_reason = (not (needs_reason or review) or isinstance(reason, str) and bool(reason.strip()) and reason.isprintable()
                             and not any(term.casefold() in reason.casefold() for term in self.terms)
@@ -901,13 +973,18 @@ class Scanner:
                                        and approval.get("source_sha256") == source_sha256
                                        and approval.get("line") == line and approval.get("column") == column
                                        and (column is not None or not reviewable_secret))
-            if (reviewed_false_positive if review else eligible) and exact and valid_reason:
-                self.matched_approvals.add(approval_index)
+            if (reviewed_false_positive if review else eligible) and valid_reason:
+                if approval_index is None:
+                    published_review = published_review or commit
+                else:
+                    self.matched_approvals.add(approval_index)
+                    head_approved = True
                 approved = True
                 matched_legacy |= legacy_match
                 matched_current |= exact and not legacy_match
                 reviewed_by = "false-positive" if review else reviewed_by
-                approval_reason = reason if kind == "denylist" or review else approval_reason
+                if kind == "denylist" or review:
+                    approval_reason = "[redacted]" if self.contains_derived_identity(str(reason)) else reason
         item["reviewed"] = approved
         if matched_legacy and not matched_current:
             upgrade = {"kind": kind, "path": item["path"], "legacy_fingerprint": fingerprint(legacy_value), "fingerprint": item["fingerprint"]}
@@ -920,6 +997,8 @@ class Scanner:
         if item["reviewed"] and reviewed_by:
             item["review_status"] = "accepted as exact-source false positive"
             item["reason"] = approval_reason
+        if published_review and not head_approved:
+            item["review_source"] = "release-check.json at published commit " + published_review
         if details:
             item.update(details)
         key = tuple(sorted(item.items()))
@@ -1028,42 +1107,63 @@ class Scanner:
                     self.add(scope, "personal", kind, path, len((text[:match.start()] + "x").splitlines()), match.group(),
                              object_id=object_id, source_sha256=source_digest)
 
-    def file(self, raw: bytes, scope: str, path: str, object_id: str | None = None, budget: list[int] | None = None, depth: int = 0):
+    def file(self, raw: bytes, scope: str, path: str, object_id: str | None = None, budget: list[int] | None = None, depth: int = 0, inner: str | None = None, *, is_directory: bool = False):
         if budget is None:
             self.stats[scope + "_files"] += 1
             budget = [ARCHIVE_MAX_BYTES, ARCHIVE_MAX_MEMBERS]
         self.text(path.encode("utf-8", errors="surrogateescape"), scope, path, object_id, source=False)
         self.text(raw, scope, path, object_id)
-        limited = self.metadata(raw, scope, path, object_id, budget)
+        decoded: set[str] = set()
+        limited = self.metadata(raw, scope, path, object_id, budget, decoded)
         member = Path(path.rsplit("!", 1)[-1])
         name, suffix = member.name.lower(), member.suffix.lower()
         if depth and suffix == ".xml":
             self.text(html.unescape(re.sub(r"<[^>]*>", "", raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8", "replace"))).encode(), scope, path, object_id)
         if (name == ".env" or name.startswith(".env.")) and not blank_env_example(path, raw) or re.search(r"(?:^|[_.-])(?:tokens?|credentials|id_rsa|id_ed25519)(?:[_.-]|$)", name) or suffix in {".pem", ".key", ".p12", ".pfx"}:
             self.add(scope, "secrets", "credential-file", path, value=raw, object_id=object_id)
-        limited |= self.expand(raw, scope, path, object_id, budget, depth)
-        if suffix in MEDIA or archive_kind(raw) == "pdf":
-            self.add(scope, "media", "manual-review", path, value=raw, object_id=object_id)
-        if suffix not in MEDIA and not limited and (archive_kind(raw) in {"zip", "tar", "gzip"} or suffix in {".zip", ".gz", ".tar", ".7z", ".exe", ".dll", ".so", ".sqlite", ".db", ".bin"} or (b"\0" in raw and not raw.startswith((b"\xff\xfe", b"\xfe\xff")))):
+        limited |= self.expand(raw, scope, path, object_id, budget, depth, decoded)
+        format_name = metadata_format(raw)
+        if suffix in MEDIA or format_name:
+            visual = ("PDF pages" if suffix == ".pdf" or format_name == "PDF"
+                      else "image" if suffix in IMAGES or format_name in {"JPEG", "PNG"} else None)
+            details = {"metadata_decoded": tuple(sorted(decoded))}
+            if not format_name:
+                details["metadata_unsupported"] = suffix
+            if visual:
+                details["review_action"] = f"Inspect the rendered {visual} for private content or exclude the asset."
+            else:
+                details["review_action"] = "Inspect the media for private content or exclude the asset."
+            kind = "manual-review" if suffix in MEDIA or format_name == "PDF" else "binary-review"
+            self.add(scope, "media", kind, path, value=raw, object_id=object_id, details=details)
+        if suffix not in MEDIA and format_name not in {"JPEG", "PNG"} and not limited and (archive_kind(raw) in {"zip", "tar", "gzip"} or suffix in {".zip", ".gz", ".tar", ".7z", ".exe", ".dll", ".so", ".sqlite", ".db", ".bin"} or (b"\0" in raw and not raw.startswith((b"\xff\xfe", b"\xfe\xff")))):
             self.add(scope, "media", "binary-review", path, value=raw, object_id=object_id)
         if raw.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
             self.add(scope, "coverage", "lfs-content-not-scanned", path, value=raw, object_id=object_id)
-        self.deployment(raw, scope, path, object_id)
+        if not is_directory:
+            self.deployment(raw, scope, path, object_id, inner)
         return limited
 
-    def metadata(self, raw: bytes, scope: str, path: str, object_id: str | None, budget: list[int]) -> bool:
-        fields, problems = metadata_text(raw, budget)
+    def metadata(self, raw: bytes, scope: str, path: str, object_id: str | None, budget: list[int], decoded: set[str]) -> bool:
+        fields, problems = metadata_text(raw, budget, decoded=decoded)
+        self.metadata_decoded.update(decoded)
         if fields:
             self.text(fields, scope, path + "!metadata", object_id)
         for kind in sorted(problems):
-            self.add(scope, "coverage", kind, path, value=raw, object_id=object_id)
+            details = {"metadata_unreadable": metadata_format(raw),
+                       "review_action": "Repair or exclude the asset with unreadable metadata."}
+            self.add(scope, "coverage", kind, path, value=raw, object_id=object_id, details=details)
         return "archive-limit" in problems
 
-    def deployment(self, raw: bytes, scope: str, path: str, object_id: str | None):
+    def deployment(self, raw: bytes, scope: str, path: str, object_id: str | None, member: str | None = None):
         def flag(kind, line=0, value=raw):
             self.add(scope, "deployment-config", kind, path, line, value, object_id=object_id)
 
-        rel, name = path.replace("\\", "/").lower(), Path(path).name.lower()
+        self.deployment_rules(raw, path.replace("\\", "/").lower(), Path(path).name.lower(), flag)
+        if member is not None:
+            rel = member.replace("\\", "/").lower()
+            self.deployment_rules(raw, rel, Path(rel).name, flag)
+
+    def deployment_rules(self, raw: bytes, rel: str, name: str, flag):
         if ".tfstate" in name or re.search(r"\.tfvars(?:\.json)?$", name):
             flag("deployment-state")
         if re.fullmatch(r"kubeconfig(?:\.[\w-]+)?|[\w.-]+\.kubeconfig", name) or re.search(r"(?:^|/)\.kube/config$", rel):
@@ -1120,7 +1220,7 @@ class Scanner:
             if match and re.search(DEPLOYMENT_SECRET_KEY, match.group(1)) and literal_value(match.group(2), yaml):
                 flag("literal-secret", number, match.group(2).strip())
 
-    def expand(self, raw: bytes, scope: str, path: str, object_id: str | None, budget: list[int], depth: int) -> bool:
+    def expand(self, raw: bytes, scope: str, path: str, object_id: str | None, budget: list[int], depth: int, decoded: set[str]) -> bool:
         kind = archive_kind(raw)
         limited = False
         if kind is None:
@@ -1128,12 +1228,12 @@ class Scanner:
         try:
             if depth >= ARCHIVE_MAX_DEPTH:
                 raise ArchiveLimit
-            for name, data in archive_members(kind, raw, path, budget):
+            for name, data, folder in archive_members(kind, raw, path, budget):
                 if kind == "pdf":
                     self.text(data, scope, path + "!" + name, object_id)
-                    self.metadata(b"%PDF-" + data, scope, path + "!" + name, object_id, budget)
+                    self.metadata(b"%PDF-" + data, scope, path + "!" + name, object_id, budget, decoded)
                 else:
-                    limited |= self.file(data, scope, path + "!" + name, object_id, budget, depth + 1)
+                    limited |= self.file(data, scope, path + "!" + name, object_id, budget, depth + 1, name, is_directory=folder)
         except ArchiveLimit:
             self.add(scope, "coverage", "archive-limit", path, value=raw, object_id=object_id)
             return True
@@ -1141,13 +1241,13 @@ class Scanner:
             pass
         return limited
 
-    def tree(self, repo: Path):
-        paths, tracked = worktree_files(repo)
+    def tree(self, repo: Path) -> list[str]:
+        paths, _ = worktree_files(repo)
         for rel in paths:
             rel = rel.rstrip("/")
             path = repo / rel
             if path.is_symlink():
-                raw = os.readlink(path).encode()
+                raw = os.fsencode(os.readlink(path))
                 self.file(raw, "tree", rel)
                 self.add("tree", "coverage", "symlink", rel, value=raw)
             elif symlinked(repo, rel):
@@ -1156,19 +1256,56 @@ class Scanner:
                 self.add("tree", "coverage", "nested-repository", rel)
             elif not path.exists():
                 self.add("tree", "coverage", "missing-tracked-file", rel)
+            elif not path.is_file():
+                self.add("tree", "coverage", "unreadable", rel)
             else:
                 try:
                     self.file(path.read_bytes(), "tree", rel)
                 except OSError:
                     self.add("tree", "coverage", "unreadable", rel)
+        return paths
 
-    def history(self, repo: Path):
+    def published_reviews(self, repo: Path) -> dict:
+        head_entries = set(git(repo, "ls-tree", "-r", "-z", "HEAD").split(b"\0"))
+        manifests, reviews, safe_paths = {}, {}, {}
+        for oid in git(repo, "rev-list", "HEAD^@").decode().split():
+            entries = list(filter(None, git(repo, "ls-tree", "-r", "-z", oid).split(b"\0")))
+            found = {entry.split(b"\t", 1)[1].decode("utf-8", "surrogateescape"): entry.split()[1:3] for entry in entries}
+            present = {found[name][1].decode() if found[name][0] == b"blob" else None for name in MANIFEST_NAMES if name in found}
+            if len(present) != 1 or None in present:
+                continue
+            manifest = present.pop()
+            if manifest not in manifests:
+                try:
+                    approvals = json.loads(git(repo, "cat-file", "blob", manifest), object_pairs_hook=unique_json_object).get("approvals")
+                except (ValueError, AttributeError):
+                    approvals = None
+                by_path = {}
+                for approval in approvals if isinstance(approvals, list) else []:
+                    if isinstance(approval, dict) and approval.get("scope") == "history" and isinstance(approval.get("path"), str):
+                        by_path.setdefault(approval["path"], {})[json.dumps(approval, sort_keys=True)] = approval
+                manifests[manifest] = by_path
+            if not manifests[manifest]:
+                continue
+            for entry in set(entries) - head_entries:
+                metadata, path = entry.split(b"\t", 1)
+                if path not in safe_paths:
+                    decoded = path.decode("utf-8", "surrogateescape")
+                    safe_paths[path] = dict.fromkeys((self.safe_path(decoded), self._policy_safe_path(decoded)))
+                mode, _, blob = metadata.split()
+                for safe_path in safe_paths[path]:
+                    for digest, approval in manifests[manifest].get(safe_path, {}).items():
+                        reviews.setdefault((blob, path, mode), {}).setdefault(digest, (oid, approval))
+        return reviews
+
+    def history(self, repo: Path, published: bool = False):
         if git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
             self.add("history", "coverage", "shallow-history", "@git")
         commits = git(repo, "rev-list", "--all", "--reflog").splitlines()
         self.stats["history_commits"] = len(commits)
         if not commits:
             self.add("history", "coverage", "no-commits", "@git")
+        published_reviews = self.published_reviews(repo) if published else {}
         seen = set()
         for commit in commits:
             oid = commit.decode("ascii")
@@ -1186,7 +1323,11 @@ class Scanner:
                     self.add("history", "coverage", "submodule", rel, object_id=oid)
                     continue
                 raw = git(repo, "cat-file", "blob", blob.decode())
-                self.file(raw, "history", rel, blob.decode())
+                self.history_approvals = list(published_reviews.get(key, {}).values())
+                try:
+                    self.file(raw, "history", rel, blob.decode())
+                finally:
+                    self.history_approvals = []
                 if mode == b"120000":
                     self.add("history", "coverage", "symlink", rel, value=raw, object_id=oid)
 
@@ -1612,9 +1753,14 @@ def root_licence(text: str) -> str | None:
         passages, digests = LICENSE_TEXTS[identifier]
         key = licence_text_key(text, root=identifier)
         if hashlib.sha256(key.encode()).hexdigest() in digests and all(licence_text_key(p) in key for p in passages):
-            if identifier in NOTICE_LICENSES and not any(
-                    re.fullmatch(COPYRIGHT_LINE, line.strip()) for line in licence_characters(text).splitlines()):
-                return None
+            if identifier in NOTICE_LICENSES:
+                holders = {
+                    match["holder"].rstrip(".").casefold()
+                    for line in licence_characters(text).splitlines()
+                    if (match := re.fullmatch(COPYRIGHT_LINE, line.strip()))
+                }
+                if not holders or (identifier == "MIT" and holders & MIT_PLACEHOLDER_HOLDERS):
+                    return None
             return identifier
     return None
 
@@ -1800,26 +1946,85 @@ def index_paths(target: Path, paths: list[str], commit: bool = True):
         git(target, "-c", "user.name=" + EXPORT_IDENTITY[0], "-c", "user.email=" + EXPORT_IDENTITY[1], "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "Clean source export")
 
 
-def preserve_historical_attribution(repo: Path, target: Path, report: dict, terms: list[str]):
+def historical_licence_holders(raw: bytes) -> set[str]:
+    year = r"[0-9]{4}(?: *[-–] *(?:[0-9]{4}|[0-9]{2}|present))?"
+    prefix = re.compile(r"(?:(?:Portions +)?Copyright\b *(?P<marker>\(c\)|©)?|(?P<symbol>\(c\)|©)) *"
+                        rf"(?P<years>{year}(?:[ ,]+{year})*(?:,? +|$))?", re.I)
+    text = unicodedata.normalize("NFC", decode_licence(raw))
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    holders = set()
+    for index, line in enumerate(lines):
+        match = prefix.match(line)
+        if not match or not (match["marker"] or match["symbol"] or match["years"] or re.fullmatch(COPYRIGHT_LINE, line)):
+            continue
+        holder = line[match.end():]
+        if not holder and match["years"] and index + 1 < len(lines) and not prefix.match(lines[index + 1]):
+            holder = lines[index + 1]
+        if holder.rstrip(".").casefold() in MIT_PLACEHOLDER_HOLDERS:
+            continue
+        if re.sub(r"<[^<>]+>|\[[^\[\]]+\]|\{[^{}]+\}", "", holder).strip():
+            holders.add(holder)
+    return holders
+
+
+def load_owner_holders(path: Path) -> frozenset[str]:
+    raw = path.read_bytes()
+    if not raw.lstrip().startswith(b"{"):
+        return frozenset()
+    holders = json.loads(raw, object_pairs_hook=unique_json_object).get("owner_holders", [])
+    if not isinstance(holders, list) or any(not isinstance(h, str) or not h.strip() for h in holders):
+        explain("denylist owner_holders must be a list of the owner's exact licence holder names")
+        raise AuditError("denylist-schema")
+    if holders:
+        try:
+            reference = (Path.home() / ".coldlocker" / "release-denylist.sha256").read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            reference = None
+        if reference != sha256(raw):
+            explain("owner_holders are trusted only in this host's reference denylist; this denylist is not it")
+            raise AuditError("denylist-not-reference")
+    return frozenset(" ".join(unicodedata.normalize("NFC", h).split()).casefold() for h in holders)
+
+
+def preserve_historical_attribution(repo: Path, target: Path, report: dict, terms: list[str], *,
+                                    owner_holders: frozenset[str] = frozenset()):
+    checked_licences = set()
     for commit in git(repo, "rev-list", "--all", "--reflog").splitlines():
         for entry in filter(None, git(repo, "ls-tree", "-r", "-z", commit.decode()).split(b"\0")):
             metadata, raw_path = entry.split(b"\t", 1)
             path = raw_path.decode("utf-8", "surrogateescape")
-            if protected(path) and not (target / path).is_file():
-                finding_scanner = Scanner(terms)
-                finding_scanner.add("export", "license", "historical-attribution-missing", path, value=metadata)
-                report["findings"].extend(finding_scanner.findings)
-                report["counts"]["license"] = report["counts"].get("license", 0) + 1
-            elif protected(path) and any(x in Path(path).name.upper() for x in ("NOTICE", "UPSTREAM")):
+            if not protected(path):
+                continue
+            candidate = target / path
+            name = candidate.name.upper()
+            if not candidate.is_file():
+                kind, value = "historical-attribution-missing", metadata
+            elif any(x in name for x in ("NOTICE", "UPSTREAM")):
                 oid = metadata.split()[2].decode()
                 old_raw = git(repo, "cat-file", "blob", oid)
-                old = re.sub(rb"\s+", b" ", old_raw).strip()
-                current = re.sub(rb"\s+", b" ", (target / path).read_bytes()).strip()
-                if any(re.sub(rb"\s+", b" ", line).strip() not in current for line in old_raw.splitlines() if line.strip()):
-                    finding_scanner = Scanner(terms)
-                    finding_scanner.add("export", "license", "historical-attribution-changed", path, value=old)
-                    report["findings"].extend(finding_scanner.findings)
-                    report["counts"]["license"] = report["counts"].get("license", 0) + 1
+                current = re.sub(rb"\s+", b" ", candidate.read_bytes()).strip()
+                if all(re.sub(rb"\s+", b" ", line).strip() in current for line in old_raw.splitlines() if line.strip()):
+                    continue
+                kind, value = "historical-attribution-changed", re.sub(rb"\s+", b" ", old_raw).strip()
+            elif name.startswith(("LICENSE", "COPYING")) and metadata.startswith((b"100644 ", b"100755 ")):
+                oid = metadata.split()[2].decode()
+                if (path, oid) in checked_licences:
+                    continue
+                checked_licences.add((path, oid))
+                old_raw = git(repo, "cat-file", "blob", oid)
+                current_holders = historical_licence_holders(candidate.read_bytes())
+                dropped_holders = historical_licence_holders(old_raw) - current_holders
+                if not dropped_holders or (current_holders and all(
+                    holder.casefold() in owner_holders for holder in dropped_holders
+                )):
+                    continue
+                kind, value = "historical-attribution-changed", old_raw
+            else:
+                continue
+            finding_scanner = Scanner(terms)
+            finding_scanner.add("export", "license", kind, path, value=value)
+            report["findings"].extend(finding_scanner.findings)
+            report["counts"]["license"] = report["counts"].get("license", 0) + 1
 
 
 def safe_environment(home: Path, bin_dir: Path) -> dict:
@@ -2202,7 +2407,8 @@ LICENSE_TEXTS = {
 
 HOLDER_WORD = r"(?:[A-Z][\w'-]*(?:\.)?|and|of|the|contributors|individual)"
 COPYRIGHT_LINE = (r"Copyright\s*(?:\([cC]\)|©)?\s*(?:[0-9]{4}(?:[ ,\-–]+[0-9]{4})*[, ]*)?"
-                  + HOLDER_WORD + r"(?:[ ]+" + HOLDER_WORD + r"){0,15}\.?(?:[ \t]+All rights reserved\.)?[ \t]*")
+                  + r"(?P<holder>" + HOLDER_WORD + r"(?:[ ]+" + HOLDER_WORD + r"){0,15})"
+                  + r"\.?(?:[ \t]+All rights reserved\.)?[ \t]*")
 
 
 def licence_text_key(text: str, *, root: str | None = None) -> str:
@@ -2449,7 +2655,7 @@ def venv_failure(output: bytes, scanner: Scanner, ensurepip_missing: bool = Fals
     # Diagnostic paths are not shell tokens: spaces and quotes can be part of a
     # filename. Discard through the end of the line rather than risk a partial path.
     text = re.sub(r"(?:[A-Za-z]:[\\/]|(?<![\w\\])\\\\|(?<![\w/\\])/)[^\r\n]*", "[redacted]", text)
-    for term in scanner.terms:
+    for term in [*scanner.terms, *scanner.derived_terms]:
         text = re.sub(re.escape(term), "[redacted]", text, flags=re.I)
     for value in scanner.private_redactions:
         text = re.sub(re.escape(value), "[redacted]", text, flags=re.I)
@@ -2459,6 +2665,8 @@ def venv_failure(output: bytes, scanner: Scanner, ensurepip_missing: bool = Fals
         text = re.sub(pattern, "[redacted]", text, flags=re.I)
     text = re.sub(r"[A-Za-z0-9_+=-]{32,}", lambda m: "[redacted]" if opaque_secret(m.group()) else m.group(), text)
     tail = "".join(c for c in text if c in "\n\t" or c.isprintable()).strip()[-1000:]
+    if scanner.contains_derived_identity(tail):
+        tail = "[redacted]"
     return {"cause": "other-venv-error", "message": f"Python {version} virtual environment creation failed; the error does not identify missing ensurepip. See the redacted error tail.", "error_tail": tail}
 
 
@@ -2521,21 +2729,23 @@ def verify(repo: Path, report_dir: Path, scanner: Scanner, manifest: dict, timeo
             if not isinstance(number, int) or not 1 <= number <= len(lines) or shlex.split(lines[number - 1]) != argv:
                 scanner.add("verification", "quality", "quickstart-document-mismatch", doc, number if isinstance(number, int) else 0)
                 return result
-    environment = None
     if backend == "coldbox":
+        vm_result = {**result, "commands": []}
         try:
-            return verify_in_coldbox(repo, scanner, manifest, timeout, tools)
+            return verify_in_coldbox(repo, scanner, manifest, timeout, tools, vm_result)
         except BackendUnavailable as error:
+            reason = str(error)
+            vm_environment = vm_result.setdefault("environment", {"backend": "coldbox"})
+            vm_environment["unavailable"] = reason
             if not host_fallback:
-                explain(f"Coldbox did not run verification ({error}); nothing ran on this host. Pass --allow-host-fallback to run it here.")
-                scanner.add("verification", "quality", "verify-backend-unavailable", "release-check.json", value=str(error),
-                            details={"reason": str(error)})
-                result["environment"] = {"backend": "coldbox", "unavailable": str(error)}
-                return result
-            explain(f"Coldbox did not run verification ({error}); running it on this host because --allow-host-fallback was given.")
-            environment = {"backend": "host", "requested": "coldbox", "fallback": str(error)}
-    if environment:
-        result["environment"] = environment
+                explain(f"Coldbox could not complete verification ({reason}). Pass --allow-host-fallback to run it on this host.")
+                scanner.add("verification", "quality", "verify-backend-unavailable", "release-check.json", value=reason,
+                            details={"reason": reason})
+                return vm_result
+            explain(f"Coldbox could not complete verification ({reason}); running it on this host because --allow-host-fallback was given.")
+            result["environment"] = {"backend": "host", "requested": "coldbox", "fallback": reason}
+            if "interface" in vm_environment:
+                result["coldbox_attempt"] = vm_result
     resolved_tools = {}
     excluded = tuple(path.resolve() for path in (repo, report_dir, *tool_exclusions))
     for name in tools:
@@ -2573,8 +2783,11 @@ def verify(repo: Path, report_dir: Path, scanner: Scanner, manifest: dict, timeo
         environment = safe_environment(workspace / "home", bin_dir)
         for step, item in enumerate([*manifest["quickstart"], *manifest["checks"]], 1):
             role, budget = item.get("role", "quickstart"), item.get("timeout", timeout)
+            started = monotonic_ns()
             code, output = command(item["argv"], clean, environment, budget)
-            results.append({"step": step, "role": role, "exit_code": code, "output_fingerprint": fingerprint(output)})
+            duration_ms = (monotonic_ns() - started) // 1_000_000
+            results.append({"step": step, "role": role, "exit_code": code, "duration_ms": duration_ms,
+                            "output_fingerprint": fingerprint(output)})
             if code:
                 details = {"role": role, "timeout": budget, "timeout_source": "manifest" if "timeout" in item else "cli"} if code == 124 else None
                 scanner.add("verification", "quality", "command-timeout" if code == 124 else "command-failed",
@@ -2634,21 +2847,32 @@ def coldbox_call(workspace: Path, timeout: int, *args: str) -> str:
     return done.stdout.decode("utf-8", "replace")
 
 
-def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int, tools: list[str]) -> dict:
-    results = []
+def require_coldbox_interface(workspace: Path, timeout: int) -> None:
+    try:
+        version = coldbox_call(workspace, timeout, "--version").strip()
+    except BackendUnavailable as error:
+        if str(error) != "coldbox-no-answer":
+            raise
+    else:
+        if re.fullmatch(r"coldbox [0-9]+\.[0-9]+\.[0-9]+ \(build [0-9a-f]{12}\)", version):
+            return
+    try:
+        interface = json.loads(coldbox_call(workspace, timeout, "version")).get("interface")
+    except (ValueError, AttributeError, RecursionError):
+        interface = None
+    if interface != COLDBOX_INTERFACE:
+        raise BackendUnavailable("coldbox-interface")
+
+
+def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int, tools: list[str], result: dict) -> dict:
+    results = result["commands"]
     log = hashlib.sha256()
-    result = {"status": "blocked", "commands": results, "dependencies": None}
     with tempfile.TemporaryDirectory(prefix="verify-", dir=verify_parent()) as tmp:
         workspace = Path(tmp)
         snapshot, clean = workspace / "snapshot", workspace / "clean"
         copy_tree(repo, snapshot, manifest, scanner)
         git(workspace, "clone", "-q", "--no-local", str(snapshot), str(clean))
-        try:
-            interface = json.loads(coldbox_call(workspace, timeout, "version")).get("interface")
-        except (ValueError, AttributeError, RecursionError):
-            interface = None
-        if interface != COLDBOX_INTERFACE:
-            raise BackendUnavailable("coldbox-interface")
+        require_coldbox_interface(workspace, timeout)
         steps = [*manifest["quickstart"], *manifest["checks"]]
         ttl = sum(item.get("timeout", timeout) for item in steps) + 4 * timeout
         name = coldbox_call(workspace, timeout, "vm", "up", "--ttl", str(ttl)).strip()
@@ -2675,6 +2899,7 @@ def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int
             if not image or len(image) > 200 or not image.isprintable():
                 raise BackendUnavailable("coldbox-image-unknown")
             result["environment"] = {"backend": "coldbox", "interface": COLDBOX_INTERFACE, "image": image}
+            result["guest_id"] = name
             archive = tempfile.SpooledTemporaryFile()
             with tarfile.open(fileobj=archive, mode="w") as bundle:
                 bundle.add(clean, arcname="export")
@@ -2694,8 +2919,11 @@ def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int
                 return result
             for step, item in enumerate(steps, 1):
                 role, budget = item.get("role", "quickstart"), item.get("timeout", timeout)
+                started = monotonic_ns()
                 code, output = shell(f"cd export && exec {VM_CLEAN_ENV} {shlex.join(item['argv'])} </dev/null\n", budget)
-                results.append({"step": step, "role": role, "exit_code": code, "output_fingerprint": fingerprint(output)})
+                duration_ms = (monotonic_ns() - started) // 1_000_000
+                results.append({"step": step, "role": role, "exit_code": code, "duration_ms": duration_ms,
+                                "output_fingerprint": fingerprint(output)})
                 if code:
                     details = {"role": role, "timeout": budget, "timeout_source": "manifest" if "timeout" in item else "cli"} if code == 124 else None
                     scanner.add("verification", "quality", "command-timeout" if code == 124 else "command-failed",
@@ -2720,22 +2948,37 @@ RESIDUAL_RISK = ("A clean result is evidence of readiness, not a guarantee: the 
 def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanner, findings: list[dict],
                        verification: dict, allowlist: list[str] | None) -> dict:
     scanned = "incomplete" if any(f["category"] == "coverage" and not f["reviewed"] for f in findings) else "checked"
+    decoded = ", ".join(sorted(scanner.metadata_decoded))
+    unreadable = ", ".join(sorted({f["metadata_unreadable"] for f in findings if f.get("metadata_unreadable")}))
+    unsupported = ", ".join(sorted({f["metadata_unsupported"] for f in findings if f.get("metadata_unsupported")}))
+    verification_status = "not run"
+    if verification.get("status") == "pass":
+        verification_status = "checked"
+    elif verification.get("commands"):
+        verification_status = "incomplete" if "unavailable" in verification.get("environment", {}) else "failed"
     categories = [
         ("secrets", scanned, "known token formats, assigned secrets, credential files and entropy in the tree, history and commit metadata"),
         ("personal data", scanned, "denylist terms, emails, phone numbers, home paths, internal hosts and private repository names"),
         ("licensing", "checked", "project licence and protected attribution files"),
         ("documentation and tests", "checked", "required documents, README limitations, issue templates and declared commands"),
-        ("verification", "checked" if verification.get("status") == "pass" else "failed" if verification.get("commands") else "not run",
-         "quickstart and declared checks in a clean clone"),
+        ("verification", verification_status, "quickstart and declared checks in a clean clone"),
         ("dependencies", "checked" if verification.get("dependencies") is not None else "not run",
          "installed dependency licences, reported by verification"),
         ("deployment settings", scanned, "Terraform state and variables, kubeconfigs, registry auth files, Kubernetes Secrets, "
          "literal secrets in Actions, Dockerfile and compose settings; self-hosted runners listed for review"),
-        ("media and binaries", "manual review", "listed for human review; contents other than expanded archives are not inspected"),
+        ("Embedded metadata", "checked" if decoded else "none decoded",
+         f"{decoded} decoded and scanned for sensitive text" if decoded else "no supported metadata fields were decoded"),
+        ("Unreadable metadata", "incomplete" if unreadable else "none reported",
+         f"{unreadable}: repair or exclude the affected assets" if unreadable else "no metadata decoding errors reported"),
+        ("Unsupported metadata", "manual review" if unsupported else "none reported",
+         f"{unsupported}: review embedded metadata manually" if unsupported else "no assets reported without a matching metadata decoder"),
+        ("Visual content", "manual review", "inspect rendered images (including screenshots) and PDF pages for private content, "
+         "then record an exact approval or exclude the asset"),
+        ("Other media and binaries", "manual review", "review the listed files and record an exact approval or exclude the asset"),
         ("application security", "not run", "no static or dynamic application security testing"),
         ("OCR", "not supported", "text inside images, including images in PDFs, is not read"),
         ("archives", scanned, "zip (docx/xlsx/pptx/jar), tar and gzip members and PDF Flate streams are expanded in memory and scanned; every archive is still listed for human review"),
-        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner and bandit run only in the export workflow, after this report"),
+        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner, bandit and opengrep run only when selected for workflow export"),
         ("remote refs and unreachable objects", "not supported", "only local refs and reflogs are scanned"),
     ]
     excluded = {"default": [], "manifest": [], "allowlist": []}
@@ -2758,15 +3001,18 @@ def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanne
 
 def audit(repo: Path, terms: list[str], manifest: dict, private_repos: list[str], verify_commands: bool, report_dir: Path, timeout: int,
           *, tool_exclusions: tuple[Path, ...] = (), source: Path | None = None, allowlist: list[str] | None = None,
-          verify_backend: str = "host", host_fallback: bool = False) -> dict:
-    scanner = Scanner(terms, private_repos, manifest["approvals"])
+          verify_backend: str = "host", host_fallback: bool = False, published: bool = False, scanner: Scanner | None = None) -> dict:
+    if scanner is None:
+        scanner = Scanner(terms, private_repos, manifest["approvals"])
     scanner.tree(repo)
-    scanner.history(repo)
+    scanner.history(repo, published)
     licensing = license_audit(repo, scanner, manifest)
     quality_audit(repo, scanner, manifest)
     if verify_commands:
         verification = verify(repo, report_dir, scanner, manifest, timeout, tool_exclusions=tool_exclusions,
                               backend=verify_backend, host_fallback=host_fallback)
+        if verify_backend == "coldbox":
+            verification["policy"] = {"backend": verify_backend, "allow_host_fallback": host_fallback}
         if verification.get("dependencies") is not None:
             licensing["dependencies"] = "pass" if not verification["dependencies"]["blocked"] else "blocked"
     else:
@@ -2778,7 +3024,10 @@ def audit(repo: Path, terms: list[str], manifest: dict, private_repos: list[str]
     def safe_approval_value(key, value):
         if key == "path" and isinstance(value, str):
             return scanner.safe_path(value)
-        if any(term.casefold() in str(value).casefold() for term in scanner.terms):
+        if key == "fingerprint" and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{16}", value):
+            return value
+        if (scanner.contains_derived_identity(str(value))
+                or any(term.casefold() in str(value).casefold() for term in scanner.terms)):
             return "[redacted]"
         return value
     stale_approvals = [
@@ -2842,6 +3091,10 @@ def outcome(report: dict) -> dict:
     unresolved = [f for f in report.get("findings", []) if not f.get("reviewed", False)]
     reasons = {f["kind"] for f in unresolved}
     failed = any(f.get("category") != "coverage" and f["kind"] not in INCOMPLETE_KINDS for f in unresolved)
+    scanner_outcomes = {scan["outcome"] for scan in report.get("scanners", [])}
+    if scanner_outcomes - {"PASS"}:
+        reasons.add("scanner-not-pass")
+    failed = failed or "FAIL" in scanner_outcomes
     if report.get("verification", {}).get("status") != "pass":
         reasons.add("verification-not-passed")
     licensing = report.get("license", {})
@@ -2938,7 +3191,27 @@ def is_github_managed_pull_ref(target: str, ref: str) -> bool:
     return github is not None and re.fullmatch(r"refs/pull/[1-9][0-9]*/(?:head|merge)", ref) is not None
 
 
-def published_binding(repo: Path, target: str, ref: str, timeout: int, credentials: bool = False, expected=None) -> dict:
+def published_tags(repo: Path, target: str, ref: str, head: str, rows: list[list[str]],
+                   timeout: int, credentials: bool, *, contribution: bool = False) -> list[str]:
+    resolved_target = git(repo, "ls-remote", "--get-url", target, timeout=timeout, credentials=credentials).decode().strip()
+    published_history = set(git(repo, "rev-list", head, timeout=timeout).decode().split())
+    default_ref = next((oid.removeprefix("ref: ") for oid, name in rows
+                        if name == "HEAD" and oid.startswith("ref: refs/heads/")), None)
+    rows = [row for row in rows if row[1] != "HEAD" or not row[0].startswith("ref: ")]
+    if contribution and default_ref is not None and default_ref != ref:
+        default_heads = [oid for oid, name in rows if name == default_ref]
+        if len(default_heads) == 1 and [default_heads[0], "HEAD"] in rows and default_heads[0] in published_history:
+            rows = [row for row in rows if row[1] not in {"HEAD", default_ref}]
+    tags = sorted(name for oid, name in rows if name.startswith("refs/tags/") and oid in published_history)
+    refs = {name for _, name in rows
+            if not (is_github_managed_pull_ref(target, name) and is_github_managed_pull_ref(resolved_target, name))}
+    if refs - {"HEAD", *tags} != {ref} or any(name == "HEAD" and oid != head for oid, name in rows):
+        raise AuditError("published-extra-refs")
+    return tags
+
+
+def published_binding(repo: Path, target: str, ref: str, timeout: int, credentials: bool = False, expected=None,
+                      *, contribution: bool = False) -> dict:
     if (not target or target.startswith("-") or "\0" in target or not ref.startswith("refs/heads/")
             or expected is not None and not all(re.fullmatch(r"[a-f0-9]{40,64}", value) for value in expected)):
         raise AuditError("published-target-invalid")
@@ -2978,14 +3251,12 @@ def published_binding(repo: Path, target: str, ref: str, timeout: int, credentia
     if local_head != head:
         raise AuditError("published-target-stale")
     try:
-        rows = [row.split("\t") for row in git(repo, "ls-remote", target, timeout=timeout, credentials=credentials).decode().splitlines()]
+        flags = ["--symref"] if contribution else []
+        raw = git(repo, "ls-remote", *flags, target, timeout=timeout, credentials=credentials)
+        rows = [row.split("\t") for row in raw.decode().splitlines()]
     except (AuditError, OSError, ValueError, subprocess.SubprocessError):
         raise AuditError("published-ref-unavailable") from None
-    resolved_target = git(repo, "ls-remote", "--get-url", target, timeout=timeout, credentials=credentials).decode().strip()
-    published_history = set(git(repo, "rev-list", "HEAD", timeout=timeout).decode().split())
-    tags = sorted(row[-1] for row in rows if row[-1].startswith("refs/tags/") and row[0] in published_history)
-    if {row[-1] for row in rows if not (is_github_managed_pull_ref(target, row[-1]) and is_github_managed_pull_ref(resolved_target, row[-1]))} - {"HEAD", *tags} != {ref} or any(row[-1] == "HEAD" and row[0] != head for row in rows):
-        raise AuditError("published-extra-refs")
+    tags = published_tags(repo, target, ref, head, rows, timeout, credentials, contribution=contribution)
     tree = git(repo, "rev-parse", "HEAD^{tree}", timeout=timeout).decode().strip()
     if expected is not None and [head, tree] != list(expected):
         raise AuditError("published-receipt-mismatch", "the target holds a commit or tree other than the signed export; do not make it public")
@@ -3015,12 +3286,18 @@ def receipt_bindings(repo: Path, args, *, tolerate_errors: bool = False) -> dict
     return bindings
 
 
+def export_identity(repo: Path) -> dict:
+    head, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+    return {"export_head": head, "export_tree": tree}
+
+
 def write_receipt(directory: Path, repo: Path, report: dict, args, *, inventory: str, source: dict | None = None):
     receipt = {"schema_version": 1, "outcome": report["outcome"], "reasons": report["reasons"],
                "created_at": datetime.now(timezone.utc).isoformat(),
-               "export_head": git(repo, "rev-parse", "HEAD").decode().strip(),
-               "export_tree": git(repo, "rev-parse", "HEAD^{tree}").decode().strip(),
+               **export_identity(repo),
                **(source or {}),
+               **({"verification_policy": report["verification"]["policy"]}
+                  if "policy" in report.get("verification", {}) else {}),
                **({"verification_environment": report["verification"]["environment"]}
                   if "environment" in report.get("verification", {}) else {}),
                "bindings": {**receipt_bindings(repo, args), "inventory": inventory}}
@@ -3045,16 +3322,36 @@ def valid_verification_environment(environment) -> bool:
         return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value))
     if not isinstance(environment, dict) or not all(isinstance(key, str) for key in environment):
         return False
-    if set(environment) == {"backend", "interface", "image", "log_sha256"}:
+    fields = set(environment)
+    if "unavailable" in fields and not slug(environment["unavailable"]):
+        return False
+    if fields - {"unavailable"} == {"backend", "interface", "image", "log_sha256"}:
         image = environment["image"]
         return (environment["backend"] == "coldbox" and environment["interface"] == COLDBOX_INTERFACE
                 and isinstance(image, str) and 0 < len(image) <= 200 and image.isprintable()
                 and isinstance(environment["log_sha256"], str) and bool(re.fullmatch(r"[a-f0-9]{64}", environment["log_sha256"])))
-    if set(environment) == {"backend", "unavailable"}:
-        return environment["backend"] == "coldbox" and slug(environment["unavailable"])
-    if set(environment) == {"backend", "requested", "fallback"}:
+    if fields == {"backend", "unavailable"}:
+        return environment["backend"] == "coldbox"
+    if fields == {"backend", "requested", "fallback"}:
         return environment["backend"] == "host" and environment["requested"] == "coldbox" and slug(environment["fallback"])
     return False
+
+
+def receipt_verification_policy(receipt: dict) -> dict:
+    environment = receipt.get("verification_environment", {})
+    if "verification_environment" in receipt and not valid_verification_environment(environment):
+        raise AuditError("receipt-invalid")
+    backend = environment.get("requested", environment.get("backend", "host"))
+    if "verification_policy" not in receipt:
+        return {"backend": backend, "allow_host_fallback": False}
+    policy = receipt["verification_policy"]
+    if (not isinstance(policy, dict) or set(policy) != {"backend", "allow_host_fallback"}
+            or policy["backend"] not in VERIFY_BACKENDS or type(policy["allow_host_fallback"]) is not bool
+            or (policy["allow_host_fallback"] and policy["backend"] != "coldbox")
+            or (receipt["outcome"] == "PASS" and policy["backend"] != backend)
+            or ("fallback" in environment and not policy["allow_host_fallback"])):
+        raise AuditError("receipt-invalid")
+    return policy
 
 
 def validate_receipt(path: Path, repo: Path, args) -> dict:
@@ -3096,10 +3393,11 @@ def validate_receipt(path: Path, repo: Path, args) -> dict:
                 or any(not isinstance(v, str) or not re.fullmatch(r"[a-f0-9]{64}", v) for v in receipt["bindings"].values())
                 or not isinstance(receipt.get("created_at"), str)
                 or any(not isinstance(receipt.get(k), str) or not re.fullmatch(r"[a-f0-9]{40,64}", receipt[k]) for k in ("export_head", "export_tree"))
-                or any(not isinstance(receipt[k], str) or not re.fullmatch(r"[a-f0-9]{40,64}", receipt[k]) for k in set(receipt) & {"source_head", "source_tree"})
-                or ("verification_environment" in receipt and not valid_verification_environment(receipt["verification_environment"]))
+                or any(not isinstance(receipt[k], str) or not re.fullmatch(r"[a-f0-9]{40,64}", receipt[k])
+                       for k in set(receipt) & {"source_head", "source_tree", "upstream_base"})
                 or (receipt["outcome"] == "PASS" and receipt["reasons"])):
             return reject("receipt fields are malformed or do not match its checksum")
+        receipt_verification_policy(receipt)
         if not repo.is_dir():
             explain("export folder does not exist or is not a folder")
         current = receipt_bindings(repo, args, tolerate_errors=True)
@@ -3120,7 +3418,10 @@ def scrub_plan(report: dict, repo: Path, manifest: dict, scanner: Scanner) -> di
     drop = [scanner.safe_path(rel) for rel in worktree_files(repo)[0]
             if excluded_path(rel, [*DEFAULT_EXCLUDES, *manifest["exclude"]])]
     replace = [f for f in report["findings"] if f["scope"] == "tree" and f["category"] in {"personal", "secrets"} and not f["reviewed"]]
-    return {"drop_files": sorted(drop), "replace_or_remove": replace, "flatten_history": True, "review_media": [f for f in report["findings"] if f["category"] == "media" and not f["reviewed"]], "preserve_attribution": True}
+    media = [f for f in report["findings"] if f["category"] == "media" and not f["reviewed"]]
+    unreadable = [f for f in report["findings"] if f.get("metadata_unreadable")]
+    return {"drop_files": sorted(drop), "replace_or_remove": replace, "flatten_history": True,
+            "review_media": media, "unreadable_metadata": unreadable, "preserve_attribution": True}
 
 
 def coverage_markdown(coverage: dict) -> list[str]:
@@ -3142,9 +3443,17 @@ def coverage_markdown(coverage: dict) -> list[str]:
 
 def write_reports(directory: Path, report: dict):
     content = json.dumps(report, indent=2, ensure_ascii=True) + "\n"
-    md = ["# Release audit", "", "Ready: " + str(report["ready"]).lower(), "", "| Category | Unresolved |", "| --- | ---: |"]
+    md = ["# Release audit", "", "Outcome: " + report["outcome"], "Ready: " + str(report["ready"]).lower()]
+    if "export_head" in report:
+        md += ["", "Candidate commit: " + report["export_head"], "Candidate tree: " + report["export_tree"]]
+    if report.get("scanners"):
+        md += ["", "## External scanners", "", "| Scanner | Outcome | Scope | Reason | Coverage |",
+               "| --- | --- | --- | --- | --- |"]
+        md += [f"| {s['name']} | {s['outcome']} | {s['scope']} | {s.get('reason', '')} | {s.get('coverage', '')} |"
+               for s in report["scanners"]]
+    md += ["", "| Category | Unresolved |", "| --- | ---: |"]
     md += [f"| {k} | {v} |" for k, v in report["counts"].items()]
-    md += ["", "License: " + json.dumps(report["license"], sort_keys=True), "", "Verification: " + json.dumps(report["verification"], sort_keys=True), "", "## Blocking and approved findings", "", "| Scope | Kind | Path | Line | Fingerprint | Term index | Status | Reason |", "| --- | --- | --- | ---: | --- | ---: | --- | --- |"]
+    md += ["", "License: " + json.dumps(report["license"], sort_keys=True), "", "Verification: " + json.dumps(report["verification"], sort_keys=True), "", "## Blocking and approved findings", "", "| Scope | Kind | Path | Line | Fingerprint | Term index | Status | Reason | Asset review |", "| --- | --- | --- | ---: | --- | ---: | --- | --- | --- |"]
     diagnostics = []
     for f in report["findings"]:
         path = f["path"].replace("|", "&#124;").replace("<", "&lt;").replace(">", "&gt;")
@@ -3152,7 +3461,14 @@ def write_reports(directory: Path, report: dict):
             diagnostics.append(f["message"] + (" Error tail: " + json.dumps(f["error_tail"]) if "error_tail" in f else ""))
         status = f.get("review_status", "reviewed" if f["reviewed"] else "blocking")
         reason = f.get("reason", "").replace("|", "&#124;").replace("<", "&lt;").replace(">", "&gt;")
-        md.append(f"| {f['scope']} | {f['kind']} | {path} | {f['line']} | {f['fingerprint']} | {f.get('term_index', '')} | {status} | {reason} |")
+        review = []
+        if f.get("metadata_decoded"):
+            review.append("Decoded " + ", ".join(f["metadata_decoded"]) + ".")
+        if f.get("metadata_unsupported"):
+            review.append("Review embedded metadata manually.")
+        if f.get("review_action") and not f["reviewed"]:
+            review.append(f["review_action"])
+        md.append(f"| {f['scope']} | {f['kind']} | {path} | {f['line']} | {f['fingerprint']} | {f.get('term_index', '')} | {status} | {reason} | {' '.join(review)} |")
     if report.get("stale_approvals"):
         md += ["", "## Stale approvals", "", "These approvals matched no finding and should be removed or updated.", "", "| Scope | Kind | Path | Fingerprint |", "| --- | --- | --- | --- |"]
         md += [f"| {a.get('scope', '')} | {a.get('kind', '')} | {a.get('path', '')} | {a.get('fingerprint', '')} |" for a in report["stale_approvals"]]
@@ -3164,6 +3480,9 @@ def write_reports(directory: Path, report: dict):
         md.append(f"| {f['scope']} | {path} | {f['line']} | {f['fingerprint']} | {f['term_index']} |")
     if "coverage" in report:
         md += coverage_markdown(report["coverage"])
+    if "allowlist_diff" in report:
+        delta = {"allowlist_diff": report["allowlist_diff"], "candidate_changes": report.get("candidate_changes", [])}
+        md += ["", "## Candidate delta", "", "```json", json.dumps(delta, indent=2), "```"]
     if "export" in report:
         md += ["", "## Export", "", "Ready: " + str(report["export"]["ready"]).lower(), "", "Counts: " + json.dumps(report["export"]["counts"], sort_keys=True), "", "Export findings and verification are in report.json."]
     if "scrub_plan" in report:
@@ -3174,15 +3493,132 @@ def write_reports(directory: Path, report: dict):
             handle.write(text)
 
 
-def main(argv: list[str] | None = None) -> int:
+def installed_git_commit(checker: Path) -> str | None:
+    try:
+        distribution = metadata.distribution("coldrelease")
+        if distribution.locate_file("release_check.py").resolve() != checker:
+            return None
+        origin = json.loads(distribution.read_text("direct_url.json") or "{}")
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        return None
+    vcs = origin.get("vcs_info") if isinstance(origin, dict) else None
+    if isinstance(vcs, dict) and vcs.get("vcs") == "git":
+        commit = vcs.get("commit_id")
+        if isinstance(commit, str) and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit):
+            return commit
+    return None
+
+
+def build_info() -> dict:
+    checker = Path(__file__).resolve()
+    modules = (checker, checker.with_name("release_workflow.py"), checker.with_name("release_templates.py"))
+    return {"version": VERSION, "installed_from_commit": installed_git_commit(checker),
+            "module_sha256": {module.name: sha256(module.read_bytes()) for module in modules if module.is_file()}}
+
+
+def local_worktree(path: Path) -> Path:
+    repo = path.expanduser().resolve()
+    root = git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n")
+    if Path(os.fsdecode(root)) != repo:
+        raise AuditError("repository-root-required")
+    return repo
+
+
+def audit_worktree_cli(argv: list[str]) -> int:
+    parser = PrivateParser(argv, prog="coldrelease audit", description="Check the local Git worktree for publication risks.")
+    parser.add_argument("repo", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--denylist", type=Path, help="Local owner term and pattern file")
+    args = parser.parse_args(argv)
+    denylist = args.denylist or env_value("DENYLIST")
+    terms = []
+    denylist_unavailable = False
+    if denylist:
+        try:
+            path = Path(denylist).expanduser()
+            if not path.is_file():
+                raise AuditError("denylist-unavailable")
+            terms = load_terms(path)
+        except Exception:
+            denylist_unavailable = True
+    scanner = Scanner(terms)
+    if denylist_unavailable:
+        scanner.add("tree", "coverage", "denylist-unavailable", "@denylist")
+    try:
+        repo = local_worktree(args.repo)
+        paths = scanner.tree(repo)
+        licenses = [repo / name for name in paths if name.upper() in ROOT_LICENSE_FILES]
+        if not licenses:
+            scanner.add("tree", "license", "missing-license", "LICENSE")
+        for path in licenses:
+            if path.is_symlink() or not path.is_file():
+                scanner.add("tree", "coverage", "unreadable-license", path.name)
+            elif not root_licence(decode_licence(path.read_bytes())):
+                scanner.add("tree", "license", "unrecognized-or-modified-license", path.name)
+    except Exception:
+        scanner.add("tree", "coverage", "worktree-unavailable", "@git")
+    findings = scanner.findings
+    if any(f["category"] != "coverage" and f["kind"] not in INCOMPLETE_KINDS for f in findings):
+        readiness, code = "Red", 1
+    elif findings:
+        readiness, code = "Yellow", 2
+    else:
+        readiness, code = "Green", 0
+    if args.json:
+        print(json.dumps({"schema_version": 1, "readiness": readiness, "findings": findings}, sort_keys=True))
+    else:
+        print(f"{readiness} | Local worktree audit, {len(findings)} findings")
+        for finding in findings:
+            location = json.dumps(finding["path"])
+            print(f"{finding['kind']} {location}:{finding['line']}")
+    return code
+
+
+def scaffold_cli(argv: list[str]) -> int:
+    from release_templates import TEMPLATES
+
+    parser = PrivateParser(argv, prog="coldrelease scaffold", description="Create one hygiene file in a local Git worktree.")
+    parser.add_argument("file", choices=(".env.example", "SECURITY.md", "LICENSE"))
+    parser.add_argument("repo", nargs="?", type=Path, default=Path("."))
+    args = parser.parse_args(argv)
+    try:
+        repo = local_worktree(args.repo)
+        if args.file == ".env.example":
+            from release_workflow import env_keys
+
+            text = "".join(f"{key}=\n" for key in (env_keys(repo) or ["APP_SETTING"]))
+        elif args.file == "LICENSE":
+            text = TEMPLATES["MIT"][1].replace("{holder}", "Name of copyright holder")
+        else:
+            text = TEMPLATES["SECURITY"][1]
+        with (repo / args.file).open("x", encoding="utf-8") as output:
+            output.write(text)
+    except FileExistsError:
+        explain(f"{args.file} already exists")
+        return 1
+    except (AuditError, OSError, RuntimeError):
+        explain(f"Could not create {args.file}")
+        return 2
+    print(f"Created {args.file}")
+    return 0
+
+
+def main(argv: list[str] | None = None, *, source_terms: tuple[str, ...] = (), contribution: bool = False) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     legacy_repo = bool(argv and Path(argv[0]).is_dir() and (len(argv) == 1 or argv[1].startswith("-")))
-    if argv and not legacy_repo and argv[0] in {"preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "prune", "review", "sanitize", "release", "survey"}:
+    if argv and not legacy_repo and argv[0] == "audit":
+        return audit_worktree_cli(argv[1:])
+    if argv and not legacy_repo and argv[0] == "scaffold":
+        return scaffold_cli(argv[1:])
+    if argv and not legacy_repo and argv[0] in {"preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "make-public", "prune", "review", "sanitize", "release", "survey"}:
         from release_workflow import main as workflow_main
         return workflow_main(argv)
-    parser = PrivateParser(description=__doc__, epilog="Workflow commands: preflight, plan, check, export, approve, publish, ship, status, confirm-public, prune, review, sanitize, release, survey. Use COMMAND --help.")
+    parser = PrivateParser(argv, description=__doc__, epilog="Workflow commands: preflight, plan, check, export, approve, publish, ship, status, confirm-public, make-public, prune, review, sanitize, release, survey. Use COMMAND --help.")
     parser.add_argument("repo", type=Path, nargs="?")
-    parser.add_argument("--version", action="version", version=f"coldrelease {VERSION}")
+    if parser.json_output:
+        parser.add_argument("--version", action="store_true")
+    else:
+        parser.add_argument("--version", action="version", version=f"coldrelease {VERSION}")
+    parser.add_argument("--build-info", action="store_true", help="Print the version, recorded install commit and module SHA-256 hashes")
     parser.add_argument("--requirements", action="store_true", help="Print required files, README headings and manifest shape without scanning")
     parser.add_argument("--denylist", type=Path)
     parser.add_argument("--reports", type=Path)
@@ -3204,8 +3640,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--export", type=Path)
     parser.add_argument("--validate-receipt", type=Path, nargs=2, metavar=("RECEIPT_JSON", "EXPORT_DIR"))
     args = parser.parse_args(argv)
+    if args.json and getattr(args, "version", False):
+        print_cli_json({"version": VERSION}, True)
+        return 0
+    if args.build_info:
+        print_cli_json(build_info(), args.json)
+        return 0
     if args.requirements:
-        print(requirements_text(), end="")
+        if args.json:
+            print_cli_json({"requirements": requirements_text()}, True)
+        else:
+            print(requirements_text(), end="")
         return 0
     if args.repo is None and not args.validate_receipt:
         parser.error("pass a repository or --requirements")
@@ -3226,10 +3671,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expected-export requires --published-target")
     if args.validate_receipt:
         result = validate_receipt(args.validate_receipt[0].expanduser(), args.validate_receipt[1].expanduser().resolve(), args)
-        print(json.dumps(result, sort_keys=True))
+        print_cli_json(result, args.json)
         return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[result["outcome"]]
     os.umask(0o077)
     directory = None
+    scanner = None
     reports_reason = "reports folder cannot be created or written; pass --reports a writable folder"
     try:
         repo = args.repo.expanduser().resolve()
@@ -3241,8 +3687,6 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("denylist file does not exist or cannot be read", file=sys.stderr)
             raise
-        manifest = manifest_for(repo, args.manifest)
-        scanner = Scanner(terms, args.private_repo, manifest["approvals"])
         root = Path(args.reports or env_value("REPORTS") or "~/.local/state/coldrelease").expanduser().resolve()
         if root == repo or repo in root.parents:
             raise AuditError("reports-inside-source")
@@ -3254,13 +3698,20 @@ def main(argv: list[str] | None = None) -> int:
                 raise AuditError("export-contains-denylist")
         if args.use_git_credentials:
             global_credential_helpers()
-        published = published_binding(repo, *args.published_target, args.timeout, args.use_git_credentials, args.expected_export) if args.published_target else None
-        if published is not None and any(scanner.safe_path(tag) != tag for tag in published["tags"]):
-            raise AuditError("published-extra-refs")
+        published = None
+        if args.published_target:
+            binding_args = (repo, *args.published_target, args.timeout, args.use_git_credentials, args.expected_export)
+            published = published_binding(*binding_args, contribution=contribution)
         # Raw repository names never become report directory names if they contain a term.
         if Path(os.fsdecode(git_repository(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve() != repo:
             explain("repository path is inside another Git repository; pass its top-level folder")
             raise AuditError("not-repository-root")
+        derived_terms = tuple(dict.fromkeys((*source_terms, *source_identity_terms(repo))))
+        scanner = Scanner(terms, args.private_repo, derived_terms=derived_terms)
+        manifest = manifest_for(repo, args.manifest)
+        scanner.approvals.extend(manifest["approvals"])
+        if published is not None and any(scanner._policy_safe_path(tag) != tag for tag in published["tags"]):
+            raise AuditError("published-extra-refs")
         common_dir = Path(git_repository(repo, "rev-parse", "--git-common-dir").decode().strip())
         if not common_dir.is_absolute():
             common_dir = repo / common_dir
@@ -3276,22 +3727,25 @@ def main(argv: list[str] | None = None) -> int:
             raise AuditError("reports-unwritable", reports_reason) from None
         tool_exclusions = (repo, root, args.export.expanduser().resolve()) if args.export else (repo, root)
         backend = {"verify_backend": args.verify_backend, "host_fallback": args.allow_host_fallback}
-        report = audit(repo, terms, manifest, args.private_repo, args.verify, directory, args.timeout, tool_exclusions=tool_exclusions, **backend)
+        report = audit(repo, terms, manifest, args.private_repo, args.verify, directory, args.timeout, tool_exclusions=tool_exclusions,
+                       published=published is not None, scanner=scanner, **backend)
         if args.scrub_plan:
             report["scrub_plan"] = scrub_plan(report, repo, manifest, scanner)
         if args.export:
             target = args.export.expanduser().resolve()
-            copy_tree(repo, target, manifest, scanner)
+            copy_scanner = Scanner(terms, args.private_repo, manifest["approvals"], derived_terms=derived_terms)
+            copy_tree(repo, target, manifest, copy_scanner)
             candidate_inventory = inventory_digest(target)
-            terms = export_terms(terms, repo)
-            export_report = audit(target, terms, manifest_for(target, args.manifest), args.private_repo, args.verify, directory, args.timeout, tool_exclusions=tool_exclusions, source=repo, **backend)
-            for finding in scanner.findings:
+            candidate_terms = export_terms(terms, repo)
+            export_report = audit(target, candidate_terms, manifest_for(target, args.manifest), args.private_repo, args.verify, directory, args.timeout, tool_exclusions=tool_exclusions, source=repo, **backend)
+            for finding in copy_scanner.findings:
                 export_report["findings"].append(finding)
                 export_report["counts"][finding["category"]] = export_report["counts"].get(finding["category"], 0) + 1
-            preserve_historical_attribution(repo, target, export_report, terms)
+            preserve_historical_attribution(repo, target, export_report, candidate_terms,
+                                            owner_holders=load_owner_holders(denylist))
             audited_inventory = inventory_digest(target)
             if audited_inventory != candidate_inventory:
-                finding_scanner = Scanner(terms)
+                finding_scanner = Scanner(candidate_terms)
                 finding_scanner.add("export", "quality", "candidate-mutated", ".")
                 export_report["findings"].extend(finding_scanner.findings)
                 export_report["counts"]["quality"] = export_report["counts"].get("quality", 0) + 1
@@ -3299,9 +3753,9 @@ def main(argv: list[str] | None = None) -> int:
             export_report["coverage"]["excluded_paths"] = report["coverage"]["excluded_paths"]
             report["export"] = export_report
         if published is not None:
-            if published_binding(repo, *args.published_target, args.timeout, args.use_git_credentials, args.expected_export) != published:
+            if published_binding(*binding_args, contribution=contribution) != published:
                 raise AuditError("published-target-mutated")
-            report["published_target"] = published
+            report["published_target"] = {**published, "tags": [scanner.safe_path(tag) for tag in published["tags"]]}
             url = args.published_target[0]
             try:
                 resolved = git(repo, "ls-remote", "--get-url", url, timeout=args.timeout,
@@ -3320,7 +3774,7 @@ def main(argv: list[str] | None = None) -> int:
             write_receipt(directory, target, report["export"], args, inventory=audited_inventory)
         summary = {"outcome": report["outcome"], "ready": report["ready"], "counts": report["counts"]}
         if published is not None:
-            summary["published_target"] = published
+            summary["published_target"] = report["published_target"]
             if "github_settings" in report:
                 summary["github_settings"] = report["github_settings"]
         if "export" in report:
@@ -3328,12 +3782,17 @@ def main(argv: list[str] | None = None) -> int:
             summary["export_ready"] = report["export"]["ready"]
             summary["export_counts"] = report["export"]["counts"]
         summary["report"] = name + "/" + stamp + "/report.json"
-        print(json.dumps(summary))
+        if args.json:
+            if args.scrub_plan:
+                summary["scrub_plan"] = report["scrub_plan"]
+            print_cli_json(summary, True)
+        else:
+            print(json.dumps(summary))
         if args.reports is None:
             location = str(directory / "report.json")
             home = str(Path.home())
             beyond_home = "~" + location[len(home):] if location.startswith(home + os.sep) else location
-            if (scanner.safe_path(beyond_home) != beyond_home
+            if (scanner.safe_path(beyond_home) != beyond_home or scanner.contains_derived_identity(location)
                     or any(term.casefold() in location.casefold() for term in scanner.terms)):
                 location = "[path-" + fingerprint(location) + "]"
             print("report: " + location, file=sys.stderr)
@@ -3343,7 +3802,7 @@ def main(argv: list[str] | None = None) -> int:
         hint = fingerprint_upgrade_hint([report, report.get("export", {})])
         if hint:
             print(hint, file=sys.stderr)
-        if args.scrub_plan:
+        if args.scrub_plan and not args.json:
             print(json.dumps(report["scrub_plan"], indent=2))
         return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[report.get("export", report)["outcome"]]
     except (AuditError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError) as exc:
@@ -3362,9 +3821,12 @@ def main(argv: list[str] | None = None) -> int:
         failure = {"outcome": "FAIL" if failed else "INCOMPLETE", "ready": False, "error": error}
         detail = exc.detail if isinstance(exc, AuditError) else failure_cause(exc)
         if detail:
-            failure["detail"] = detail
+            failure["detail"] = "[redacted]" if scanner and scanner.contains_derived_identity(detail) else detail
         if error == "reports-unwritable":
             print(exc.detail, file=sys.stderr)
+        if args.json:
+            print_cli_json(failure, True)
+        elif error == "reports-unwritable":
             print(json.dumps(failure, separators=(",", ":")))
         else:
             print(json.dumps(failure, separators=(",", ":")), file=sys.stderr)

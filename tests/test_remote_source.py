@@ -9,6 +9,7 @@ from unittest.mock import patch
 import release_check as rc
 import release_workflow as workflow
 import test_release_check as fixtures
+import test_release_workflow as flows
 
 
 def verified(*args, **kwargs):
@@ -35,6 +36,7 @@ class RemoteSourceTests(unittest.TestCase):
         (home / ".coldlocker").mkdir(parents=True)
         (home / ".coldlocker/release-denylist.sha256").write_text(rc.sha256(self.testbed.denylist.read_bytes()) + "\n")
         self.enterContext(patch.dict("os.environ", {"HOME": str(home)}))
+        self.enterContext(flows.WorkflowTests.fake_scanners(self))
 
     def remote_refs(self):
         rows = subprocess.run(["git", "--git-dir", str(self.remote), "for-each-ref", "--format=%(refname) %(objectname)"],
@@ -46,6 +48,25 @@ class RemoteSourceTests(unittest.TestCase):
         with redirect_stdout(output):
             code = rc.main([command, source or self.url, "--denylist", str(self.testbed.denylist), *extra])
         return code, json.loads(output.getvalue())
+
+    def test_preflight_discovers_history_from_mirror_only_refs(self):
+        self.testbed.git("switch", "--detach")
+        (self.testbed.repo / "archived.txt").write_text("HiddenPerson\n")
+        self.testbed.commit("Synthetic archived fixture")
+        self.testbed.git("update-ref", "refs/archive/synthetic", "HEAD")
+        remote = self.root / "archive.git"
+        self.testbed.git("switch", "main")
+        self.testbed.git("clone", "--mirror", str(self.testbed.repo), str(remote))
+
+        source = remote.as_uri()
+        code, result = self.cli("preflight", "--run", "first", source=source)
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), result)
+        checkout = workflow.source_repository(source, "first")
+        self.assertEqual(rc.git(checkout, "for-each-ref", "refs/archive"), b"")
+        report = workflow.read_json(checkout.parent / result["source_discovery"]["report"])
+        self.assertIn("source mirror", report["scope"]["history"])
+        self.assertIn(("history", "archived.txt", "denylist"),
+                      {(f["scope"], f["path"], f["kind"]) for f in report["findings"]})
 
     def test_preflight_clones_a_mirror_records_refs_and_continues_without_writing_the_remote(self):
         before = self.remote_refs()
@@ -72,14 +93,15 @@ class RemoteSourceTests(unittest.TestCase):
                 code, result = self.cli("approve", "--run", "first", "--verify", "--target", target, source=source)
                 self.assertEqual((code, result["reasons"]), (2, ["target-is-source"]), result)
         self.assertFalse((run / "approval.json").exists())
+        scanner_path = workflow.export_attempt(run) / "scanners.json"
+        scans = workflow.read_json(scanner_path)
+        scanner_path.write_text(json.dumps([row for row in scans if row["name"] != "trufflehog"]))
         output = io.StringIO()
         with redirect_stdout(output):
             rc.main(["status", self.url, "--run", "first", "--denylist", str(self.testbed.denylist), "--json"])
         status = json.loads(output.getvalue())
-        self.assertEqual(status["reasons"], ["scanners-required"])
-        steps = status["next"].split(" && ")
-        self.assertEqual([step.split()[1:3] for step in steps], [["preflight", self.url], ["plan", self.url]])
-        self.assertTrue(all("--run NEW_RUN" in step for step in steps))
+        self.assertEqual((status["state"], status["reasons"]), ("export-not-pass", ["coverage-required"]))
+        self.assertEqual(status["next"].split()[1:5], ["export", self.url, "--run", "first"])
         self.assertEqual(self.cli("preflight", "--run", "first")[1]["outcome"], "PASS")
         self.assertEqual(workflow.read_json(run / "source.json"), record)
         self.assertEqual(self.remote_refs(), before)
@@ -110,6 +132,71 @@ class RemoteSourceTests(unittest.TestCase):
         code, result = self.cli("plan", "--run", "never")
         self.assertEqual((code, result["reasons"]), (2, ["source-not-cloned"]))
 
+    def test_release_binds_a_branch_tag_or_commit_before_preflight(self):
+        self.testbed.git("switch", "-q", "side")
+        (self.testbed.repo / "selected.txt").write_text("Selected revision\n")
+        self.testbed.commit("Select these contents")
+        selected = self.testbed.git("rev-parse", "HEAD").decode().strip()
+        self.testbed.git("tag", "-f", "-a", "-m", "Selected", "v1")
+        rc.git(self.remote, "fetch", "-q", str(self.testbed.repo),
+               "+refs/heads/side:refs/heads/side", "+refs/tags/v1:refs/tags/v1")
+        before = self.remote_refs()
+        self.enterContext(patch.object(rc, "verify", side_effect=verified))
+
+        for index, revision in enumerate(("side", "refs/tags/v1", selected)):
+            if index:
+                rc.git(self.remote, "update-ref", "refs/heads/side", selected)
+            with self.subTest(revision=revision):
+                run_id = f"selected-{index}"
+                target = self.root / f"delivery-{index}.git"
+                rc.git(self.root, "init", "-q", "--bare", "-b", "delivery", str(target))
+                flags = ("--run", run_id, "--verify", "--target", str(target),
+                         "--ref", "refs/heads/delivery", "--scanner", "gitleaks")
+                try:
+                    code, result = self.cli("release", *flags, "--source-revision", revision)
+                except SystemExit as error:
+                    self.fail(f"release rejected the revision argument (exit {error.code})")
+                self.assertEqual((code, result["reasons"]), (2, ["release-not-pushed"]), result)
+                checkout = workflow.source_repository(self.url, run_id)
+                run = checkout.parent
+                self.assertEqual(rc.git(checkout, "rev-parse", "HEAD").decode().strip(), selected)
+                source = workflow.read_json(run / "source.json")
+                self.assertEqual((source["revision"], source["source_head"], source["refs"]), (revision, selected, before))
+                attempt = run / "attempts" / workflow.read_json(run / "export.json")["attempt"]
+                self.assertEqual(workflow.read_json(attempt / "receipt.json")["source_head"], selected)
+                approval = workflow.read_json(run / "approval.json")
+                self.assertEqual((approval["source_head"], approval["ref"]), (selected, "refs/heads/delivery"))
+                self.assertEqual(self.remote_refs(), before)
+                self.assertFalse(self.pushed.exists())
+
+                rc.git(self.remote, "update-ref", "refs/heads/side", before["refs/heads/main"])
+                moved = {**before, "refs/heads/side": before["refs/heads/main"]}
+                code, result = self.cli("release", *flags, "--source-revision", "main")
+                self.assertEqual((code, result["reasons"]), (2, ["source-revision-mismatch"]), result)
+                subprocess.run(workflow.push_command(run, approval), capture_output=True, check=True)
+                code, result = self.cli("release", *flags)
+                self.assertEqual((code, result["final_gate"]["outcome"]), (0, "PASS"), result)
+                self.assertEqual(rc.git(target, "show", "refs/heads/delivery:selected.txt"), b"Selected revision\n")
+                self.assertEqual(workflow.read_json(run / "source.json"), source)
+                self.assertEqual(self.remote_refs(), moved)
+                self.assertFalse(self.pushed.exists())
+
+                rc.git(checkout, "checkout", "-q", "--detach", before["refs/heads/main"])
+                for source_arg in (self.url, str(checkout)):
+                    code, result = self.cli("status", "--run", run_id, "--json", source=source_arg)
+                    self.assertEqual((code, result["reasons"]), (2, ["source-revision-changed"]), result)
+
+    def test_invalid_source_revision_can_be_retried_in_the_same_run(self):
+        for invalid in ("missing", "--help", "HEAD:README.md"):
+            try:
+                code, result = self.cli("preflight", "--run", "retry", "--source-revision=" + invalid)
+            except SystemExit as error:
+                self.fail(f"preflight rejected the revision argument (exit {error.code})")
+            self.assertEqual((code, result["reasons"]), (2, ["source-revision-invalid"]), result)
+        checkout = workflow.source_repository(self.url, "retry")
+        self.assertFalse((checkout.parent / "source.json").exists())
+        self.assertEqual(self.cli("preflight", "--run", "retry", "--source-revision", "main")[0], 0)
+
     def test_remote_spec_forms(self):
         self.assertEqual(workflow.remote_url("OWNER/REPO"), "https://github.com/OWNER/REPO.git")
         self.assertEqual(workflow.remote_url("OWNER/REPO.git"), "https://github.com/OWNER/REPO.git")
@@ -120,8 +207,9 @@ class RemoteSourceTests(unittest.TestCase):
         local = self.root / "git@host:path"
         local.mkdir()
         self.assertIsNone(workflow.remote_url(str(local)))
-        keys = {workflow.repository_key(url) for url in ("https://github.com/OWNER/REPO.git", "git@github.com:OWNER/REPO.git",
-                                                           "ssh://git@github.com:22/OWNER/REPO.git", "https://github.com:443/owner/repo/")}
+        keys = {workflow.repository_key(self.testbed.repo, url) for url in (
+            "https://github.com/OWNER/REPO.git", "git@github.com:OWNER/REPO.git",
+            "ssh://git@github.com:22/OWNER/REPO.git", "https://github.com:443/owner/repo/")}
         self.assertEqual(keys, {"github.com/owner/repo"})
         for url, reason in (("https://user:" + "secret-value@github.com/OWNER/REPO.git", "source-url-credentials"),
                             ("https://secret-value@github.com/OWNER/REPO.git", "source-url-credentials"),

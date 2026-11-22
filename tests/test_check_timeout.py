@@ -12,6 +12,7 @@ from unittest import mock
 import release_check as rc
 import release_workflow as workflow
 import test_release_check as fixtures
+import test_release_workflow as flows
 
 
 
@@ -21,6 +22,7 @@ class CheckTimeoutTests(unittest.TestCase):
         self.testbed.setUp()
         self.addCleanup(self.testbed.doCleanups)
         self.repo = self.testbed.repo
+        self.root = self.testbed.root
 
     def set_check(self, seconds=5, **fields):
         argv = ["python", "-c", f"import time;time.sleep({seconds})"]
@@ -39,6 +41,7 @@ class CheckTimeoutTests(unittest.TestCase):
         return self.workflow("export", run, "--verify")
 
     def test_check_over_its_manifest_timeout_fails_export_and_a_larger_budget_passes(self):
+        self.enterContext(flows.WorkflowTests.fake_scanners(self))
         self.set_check(timeout=2)
         code, result, err = self.export("short")
         self.assertEqual((code, result["outcome"]), (1, "FAIL"), result)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coldrelease"
-version = "0.1.0"
+version = "0.2.0"
 description = "Check whether an agent-made repository is safe to publish, then export it with fresh history and a receipt"
 requires-python = ">=3.11"
 readme = "README.md"

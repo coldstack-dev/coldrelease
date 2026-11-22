@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,19 +24,51 @@ import urllib.parse
 import release_check as rc
 from release_templates import TEMPLATES
 
-COMMANDS = ("preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "prune", "review", "sanitize", "release", "survey")
-SCANNERS = ("gitleaks", "trufflehog", "osv-scanner", "bandit")
+COMMANDS = ("preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "make-public", "prune", "review", "sanitize", "release", "survey")
+SCANNER_SCOPES = {"gitleaks": "candidate Git history", "trufflehog": "candidate Git history",
+                  "osv-scanner": "candidate dependency inventory", "bandit": "candidate Python source",
+                  "opengrep": "candidate JavaScript and TypeScript source"}
+SCANNERS = tuple(SCANNER_SCOPES)
 SECRET_SCANNERS = ("gitleaks", "trufflehog")
+APPSEC_SCANNERS = {"bandit": "Bandit", "opengrep": "Opengrep"}
+OPENGREP_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+OTHER_SOURCE_SUFFIXES = OPENGREP_SUFFIXES | {
+    ".c", ".cc", ".cpp", ".cs", ".dart", ".ex", ".exs", ".fs", ".go", ".h", ".hpp", ".java", ".kt",
+    ".kts", ".lua", ".php", ".pl", ".ps1", ".r", ".rb", ".rs", ".scala", ".sh", ".swift", ".vue",
+}
+PYTHON_LOCKS = ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml")
+MANIFEST_LOCKS = {
+    "pyproject.toml": PYTHON_LOCKS, "setup.py": PYTHON_LOCKS, "setup.cfg": PYTHON_LOCKS,
+    "Pipfile": ("Pipfile.lock",), "environment.yml": ("conda-lock.yml",),
+    "package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"),
+    "Cargo.toml": ("Cargo.lock",), "go.mod": ("go.sum",), "composer.json": ("composer.lock",),
+    "Gemfile": ("Gemfile.lock",), "pom.xml": (),
+    "build.gradle": ("gradle.lockfile",), "build.gradle.kts": ("gradle.lockfile",),
+    "Package.swift": ("Package.resolved",), "pubspec.yaml": ("pubspec.lock",), "mix.exs": ("mix.lock",),
+    "DESCRIPTION": ("renv.lock",), "conanfile.txt": ("conan.lock",), "conanfile.py": ("conan.lock",),
+}
+DEPENDENCY_LOCKS = {name for locks in MANIFEST_LOCKS.values() for name in locks} | {"packages.lock.json"}
 OSV_BLOCKING_SEVERITIES = {"HIGH", "CRITICAL"}
 MINIMUM_VERSIONS = {"osv-scanner": (r"osv-scanner version: (\d+)\.(\d+)\.(\d+)", (2, 5, 1)),
-                    "bandit": (r"bandit (\d+)\.(\d+)\.(\d+)", (1, 8, 0))}
+                    "bandit": (r"bandit (\d+)\.(\d+)\.(\d+)", (1, 8, 0)),
+                    "opengrep": (r"(\d+)\.(\d+)\.(\d+)", (1, 33, 1))}
 BANDIT_LEVELS = {"UNDEFINED", "LOW", "MEDIUM", "HIGH"}
+OPENGREP_RULES = b"""rules:
+  - id: javascript-dynamic-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Avoid evaluating dynamic JavaScript expressions.
+    patterns:
+      - pattern: eval($VALUE)
+      - pattern-not: eval("...")
+"""
 NOTICE = "PASS means the declared checks passed; it does not guarantee safety."
 GUARD_REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 RECORD_MAX_AGE_DAYS = 7
+PREFLIGHT_CACHE_LIMIT = 64
 APPROVAL_KEYS = {"schema_version", "receipt_sha256", "source_head", "source_tree", "scanners", "target", "ref",
                  "expected_public_head", "release_head", "denylist", "recipe", "allowlist", "allowlist_diff", "changes_sha256",
-                 "target_visibility"}
+                 "target_visibility", "first_release_repository_id"}
 RECIPE_KEYS = ("quickstart", "checks", "verify_tools")
 RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 REVIEW_DECISIONS = ("approve", "exclude", "fix")
@@ -43,6 +76,7 @@ TRANSFORM_KEYS = {"drop": {"op", "path"}, "replace": {"op", "path", "fingerprint
                   "strip-metadata": {"op", "path"}, "add": {"op", "template"}}
 ATTRIBUTION_FILE = re.compile(r"(?:^|/)(?:AUTHORS|CONTRIBUTORS|ATTRIBUTION|COPYRIGHT|CREDITS)[^/]*$", re.I)
 RECIPE_FINDINGS = {"quickstart-not-declared", "test-command-not-declared"}
+SOURCE_DISCOVERY = "source-discovery.json"
 REVIEW_CHOICES = {"a": "approve", "e": "exclude", "f": "fix", "s": "skip", "": "skip"}
 PYTHON_INSTALLS = [["python", "-m", "pip", "install"], ["python3", "-m", "pip", "install"], ["pip", "install"], ["pip3", "install"]]
 NPM_INSTALLS = [["npm", "install"], ["npm", "ci"]]
@@ -134,13 +168,32 @@ def remote_url(text):
     return None
 
 
-def repository_key(url):
+def local_repository_key(repo, path):
+    path = (repo / Path(path).expanduser()).resolve()
+    for candidate in (path / ".git", path, Path(str(path) + ".git")):
+        if candidate.exists():
+            with suppress(rc.AuditError):
+                git_dir = os.fsdecode(rc.git(repo, "rev-parse", "--resolve-git-dir", str(candidate))).removesuffix("\n")
+                common = rc.git(repo, "--git-dir=" + git_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                return Path(os.fsdecode(common).removesuffix("\n")).resolve()
+    return path
+
+
+def repository_key(repo, url):
     if "://" in url:
         parsed = urllib.parse.urlsplit(url)
-        url = (parsed.hostname or "") + parsed.path
+        host, path = parsed.hostname or "", urllib.parse.unquote(parsed.path)
+        if parsed.scheme == "file":
+            return local_repository_key(repo, path)
     else:
-        url = re.sub(r"^([^/@:]+@)?([^/:]+):(?!/)", r"\2/", url)
-    return url.rstrip("/").removesuffix(".git").lower()
+        match = re.fullmatch(r"(?:[^/@:]+@)?([^/:]+):(.+)", url)
+        if not match:
+            return local_repository_key(repo, url)
+        host, path = match.groups()
+    host = host.lower().rstrip(".")
+    if host == "ssh.github.com":
+        host = "github.com"
+    return host + "/" + path.strip("/").lower().removesuffix(".git")
 
 
 def source_repository(url, run_id):
@@ -149,35 +202,56 @@ def source_repository(url, run_id):
     return runs_root() / state_key(name, url.encode()) / run_id / "source"
 
 
-def clone_source(url, checkout, timeout, credentials):
+def clone_source(url, checkout, timeout, credentials, revision):
     workspace = checkout.parent
+    mirror = workspace / "mirror.git"
     require(not any(p.is_symlink() for p in (workspace, *workspace.parents)), "run-symlink")
     workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     with run_lock(workspace):
         if (workspace / "source.json").is_file():
             return
-        for partial in (workspace / "mirror.git", checkout):
+        for partial in (mirror, checkout):
             shutil.rmtree(partial, ignore_errors=True)
         try:
-            rc.git(workspace, "clone", "--quiet", "--mirror", "--", url, "mirror.git", timeout=timeout, credentials=credentials)
-            rc.git(workspace, "clone", "--quiet", "--", "mirror.git", checkout.name, timeout=timeout)
+            rc.git(workspace, "clone", "--quiet", "--mirror", "--", url, mirror.name, timeout=timeout, credentials=credentials)
         except (rc.AuditError, subprocess.SubprocessError):
             raise rc.AuditError("source-clone-failed") from None
-        rows = rc.git(workspace / "mirror.git", "for-each-ref", "--format=%(refname) %(objectname)").decode().splitlines()
-        write_json(workspace / "source.json", {"schema_version": 1, "url": url, "refs": dict(row.split(" ", 1) for row in rows)})
+        binding = {}
+        if revision is not None:
+            try:
+                head = rc.git(mirror, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options",
+                              revision + "^{commit}", timeout=timeout).decode().strip()
+            except rc.AuditError:
+                raise rc.AuditError("source-revision-invalid") from None
+            binding = {"revision": revision, "source_head": head}
+        try:
+            options = ["--no-checkout"] if binding else []
+            rc.git(workspace, "clone", "--quiet", *options, "--", mirror.name, checkout.name, timeout=timeout)
+            if binding:
+                rc.git(checkout, "checkout", "--quiet", "--detach", binding["source_head"], timeout=timeout)
+        except (rc.AuditError, subprocess.SubprocessError):
+            raise rc.AuditError("source-clone-failed") from None
+        rows = rc.git(mirror, "for-each-ref", "--format=%(refname) %(objectname)").decode().splitlines()
+        write_json(workspace / "source.json",
+                   {"schema_version": 1, "url": url, "refs": dict(row.split(" ", 1) for row in rows), **binding})
 
 
 def resolve_source(args):
     url = remote_url(args.repo)
     if url is None:
+        require(args.source_revision is None, "source-revision-requires-remote")
         require(not args.use_git_credentials or args.command != "preflight", "git-credentials-selection")
         return Path(args.repo), None
     require(args.command == "preflight" or args.run, "run-required")
     args.run = args.run or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     checkout = source_repository(url, args.run)
-    if args.command == "preflight":
-        clone_source(url, checkout, args.timeout, args.use_git_credentials)
-    require((checkout.parent / "source.json").is_file(), "source-not-cloned")
+    if args.command in {"preflight", "release"}:
+        clone_source(url, checkout, args.timeout, args.use_git_credentials, args.source_revision)
+    require(not checkout.is_symlink(), "run-symlink")
+    record = checkout.parent / "source.json"
+    require(record.is_file(), "source-not-cloned")
+    if args.source_revision is not None:
+        require(read_json(record).get("revision") == args.source_revision, "source-revision-mismatch")
     return checkout, url
 
 
@@ -185,11 +259,15 @@ def legacy_root(repo):
     return repo / ".coldrelease" / "runs"
 
 
-def run_directory(repo, run_id):
+def run_directory(repo, run_id, *, read_only=False):
     require(bool(re.fullmatch(RUN_ID, run_id)), "run-invalid")
-    legacy = legacy_root(repo) / run_id
-    run = legacy if legacy.is_dir() else state_root(repo) / run_id
+    run = state_root(repo) / run_id
     require(not any(p.is_symlink() for p in (run, *run.parents)), "run-symlink")
+    legacy = legacy_root(repo) / run_id
+    if not run.exists() and legacy.is_dir():
+        require(not any(p.is_symlink() for p in (legacy, *legacy.parents)), "run-symlink")
+        require(read_only, "run-state-inside-source")
+        return legacy
     return run
 
 
@@ -304,6 +382,21 @@ def finding_values(terms, private_repos, path, raw):
     return scanner.values
 
 
+def replace_finding(terms, private_repos, path, raw, item):
+    fingerprint, placeholder = item["fingerprint"], item["placeholder"]
+    require(isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint)
+            and isinstance(placeholder, str) and 0 < len(placeholder) <= 200 and placeholder.isprintable(), "transforms-schema")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise rc.AuditError("transform-not-text") from None
+    value = finding_values(terms, private_repos, path, raw).get(fingerprint)
+    require(value is not None and value in text, "transform-not-found")
+    updated = text.replace(value, placeholder).encode()
+    require(fingerprint not in finding_values(terms, private_repos, path, updated), "transform-incomplete")
+    return updated, text.count(value)
+
+
 def named_in_checks(manifest, path):
     names = {item.get("file", "README.md") for item in manifest["quickstart"]}
     names |= {part for item in [*manifest["quickstart"], *manifest["checks"]] for arg in item["argv"]
@@ -378,18 +471,9 @@ def sanitize(repo, run, manifest, terms, private_repos, paths):
                 require(rc.metadata_text(stripped, [rc.ARCHIVE_MAX_BYTES, rc.ARCHIVE_MAX_MEMBERS]) == (b"", set()), "transform-incomplete")
                 files[path] = (mode, stripped)
             else:
-                fingerprint, placeholder = item["fingerprint"], item["placeholder"]
-                require(isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint)
-                        and isinstance(placeholder, str) and 0 < len(placeholder) <= 200 and placeholder.isprintable(), "transforms-schema")
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise rc.AuditError("transform-not-text") from None
-                value = finding_values(terms, private_repos, path, raw).get(fingerprint)
-                require(value is not None and value in text, "transform-not-found")
-                files[path] = (mode, text.replace(value, placeholder).encode())
-                require(fingerprint not in finding_values(terms, private_repos, path, files[path][1]), "transform-incomplete")
-                change.update(fingerprint=fingerprint, placeholder=placeholder, occurrences=text.count(value))
+                updated, occurrences = replace_finding(terms, private_repos, path, raw, item)
+                files[path] = (mode, updated)
+                change.update(fingerprint=item["fingerprint"], placeholder=item["placeholder"], occurrences=occurrences)
         change["after_sha256"] = rc.sha256(files[path][1])
         changes.append(change)
     staging = Path(tempfile.mkdtemp(prefix=".candidate-", dir=run))
@@ -418,12 +502,14 @@ def sanitize(repo, run, manifest, terms, private_repos, paths):
 
 def scan_target(repo, run, paths, manifest):
     record, candidate = run / "changes.json", run / "candidate"
+    spec = run / "transforms.json"
     if not record.exists() and not candidate.exists() and not candidate.is_symlink():
+        require(not spec.is_symlink() and (not spec.exists() or spec.is_file() and read_json(spec) == []),
+                "candidate-stale")
         return repo, paths, None
     require(record.is_file() and not record.is_symlink() and candidate.is_dir() and not candidate.is_symlink(),
             "candidate-incomplete")
     changes = read_json(record)
-    spec = run / "transforms.json"
     head = rc.git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     require(spec.is_file() and not spec.is_symlink() and rc.sha256(rc.canonical_json(read_json(spec))) == changes["transforms_sha256"]
             and changes["source_head"] == head and changes["source_paths"] == paths, "candidate-stale")
@@ -448,15 +534,45 @@ def preflight(repo, manifest, terms, private_repos, paths=None, *, use_cache=Fal
         return preflight_snapshot(snapshot, manifest, terms, private_repos, cache=cache, policy_digest=policy_digest)
 
 
+def discover_source(repo, run, args, manifest, terms):
+    history = repo.parent / "mirror.git" if args.remote else repo
+    derived_terms = args.redactor.derived_terms if history == repo else tuple(
+        dict.fromkeys((*args.redactor.derived_terms, *rc.source_identity_terms(history))))
+    scanner = rc.Scanner(terms, args.private_repo, manifest["approvals"], derived_terms=derived_terms)
+    scanner.tree(repo)
+    scanner.history(history)
+    report = {
+        "scope": {
+            "tree": "Tracked and non-ignored untracked files, except untracked generated directories",
+            "history": "Commits reachable from local refs and reflogs in the " + ("source mirror" if args.remote else "source checkout"),
+            "export_exclusions_applied": False,
+        },
+        "stats": dict(scanner.stats),
+        "findings": scanner.findings,
+    }
+    replace_file(run / SOURCE_DISCOVERY, lambda path: write_json(path, report))
+    counts = {"exposure": {}, "coverage": {}}
+    for finding in report["findings"]:
+        if not finding["reviewed"]:
+            category = finding["category"]
+            kind = finding["kind"]
+            if category == "coverage" or kind in rc.INCOMPLETE_KINDS:
+                counts["coverage"][kind] = counts["coverage"].get(kind, 0) + 1
+            else:
+                counts["exposure"][category] = counts["exposure"].get(category, 0) + 1
+    return {"report": SOURCE_DISCOVERY, "finding_count": len(report["findings"]), "unresolved": counts}
+
+
 def preflight_cache_directory(source):
     try:
-        directory = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-                     / "coldrelease" / "preflight-v1").expanduser().resolve()
-        if directory.is_relative_to(source) or any((parent / ".git").exists()
-                                                   for parent in (directory, *directory.parents)):
+        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser().resolve()
+        product = cache / "coldrelease"
+        directory = product / "preflight-v1"
+        if (product.is_symlink() or directory.is_symlink() or directory.is_relative_to(source)
+                or any((parent / ".git").exists() for parent in (directory, *directory.parents))):
             return None
         return directory
-    except OSError:
+    except (OSError, RuntimeError):
         return None
 
 
@@ -474,6 +590,37 @@ def preflight_cache_key(repo, manifest, terms, private_repos, policy_digest):
         "version": rc.VERSION, "runtime": [sys.version, sys.platform, locale.getpreferredencoding(False)],
         "policy": manifest, "terms": terms, "private_repos": private_repos,
     }))
+
+
+def store_preflight_cache(entry, payload):
+    cache = entry.parent
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.scandir(fd) as files:
+            entries = sorted(
+                (file.stat(follow_symlinks=False).st_mtime_ns, file.name)
+                for file in files
+                if re.fullmatch(r"[a-f0-9]{64}\.json", file.name)
+                and file.is_file(follow_symlinks=False)
+                and file.name != entry.name
+            )
+        for _, name in entries[:max(0, len(entries) - PREFLIGHT_CACHE_LIMIT + 1)]:
+            os.unlink(name, dir_fd=fd)
+        temporary = ".entry.json.tmp"
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=fd)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(temporary, flags, 0o600, dir_fd=fd), "wb") as handle:
+                handle.write(payload)
+            os.replace(temporary, entry.name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def preflight_static(repo, scanner, manifest, cache, policy_digest):
@@ -495,22 +642,9 @@ def preflight_static(repo, scanner, manifest, cache, policy_digest):
     licensing = rc.license_audit(repo, scanner, manifest)
     rc.quality_audit(repo, scanner, manifest)
     if entry is not None:
-        temporary = None
-        try:
-            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with suppress(OSError):
             data = {"license": licensing, "findings": scanner.findings}
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as handle:
-                temporary = Path(handle.name)
-                handle.write(rc.canonical_json({"key": key, "data": data, "sha256": rc.sha256(rc.canonical_json(data))}))
-            os.replace(temporary, entry)
-        except OSError:
-            pass
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            store_preflight_cache(entry, rc.canonical_json({"key": key, "data": data, "sha256": rc.sha256(rc.canonical_json(data))}))
     return licensing
 
 
@@ -661,7 +795,7 @@ def write_evidence(attempt, report, manifest, name):
     verification = report["verification"]
     rows = verification["commands"]
     steps = [{"step": f"{row['role']} {row['step']}", "command": shlex.join(items[row["step"] - 1]["argv"]),
-              "status": "fail" if row["exit_code"] else "pass", "duration_ms": 0, "inputs_hash": None,
+              "status": "fail" if row["exit_code"] else "pass", "duration_ms": row["duration_ms"], "inputs_hash": None,
               **({"failing_excerpt": f"exit {row['exit_code']}"} if row["exit_code"] else {})} for row in rows]
     failed = [row for row in rows if row["exit_code"]]
     kinds = sorted({f["kind"] for f in report["findings"] if f["scope"] == "verification"})
@@ -687,6 +821,10 @@ def write_evidence(attempt, report, manifest, name):
               **({"procedure": {"recipe": "coldrelease", "commands": [shlex.join(item["argv"]) for item in items]}} if items else {}),
               "artifacts": [{"path": "receipt.json", "sha256": rc.sha256((attempt / "receipt.json").read_bytes()),
                              "description": "Coldrelease receipt: the release-safety verdict for this export"}]}
+    if "guest_id" in verification:
+        record["environment"] = {"host": "unknown", "os": verification["environment"]["image"],
+                                 "isolation": "vm", "guest_id": verification["guest_id"]}
+        record["artifacts"][0]["description"] += ", including verification_environment.log_sha256"
     write_json(attempt / "verify-evidence.json", record)
 
 
@@ -696,7 +834,7 @@ def validate_export(attempt, args):
     receipt = read_json(attempt / "receipt.json")
     require(all(isinstance(receipt.get(k), str) for k in ("source_head", "source_tree")), "receipt-invalid")
     require(rc.git(attempt / "export", "rev-list", "--count", receipt["export_head"]).strip() == b"1", "export-ancestry")
-    actual_paths = sorted(os.fsdecode(p) for p in rc.git(attempt / "export", "ls-tree", "-r", "--name-only", "-z", receipt["export_head"]).split(b"\0") if p)
+    actual_paths = tracked_export_paths(attempt / "export", receipt["export_head"])
     require(actual_paths == read_json(attempt / "allowlist.json"), "export-allowlist")
     return receipt
 
@@ -709,14 +847,48 @@ def scanner_binary(name, repo):
     return binary
 
 
+def scanner_requirements(paths):
+    required = set(SECRET_SCANNERS)
+    inventory = {Path(path) for path in paths}
+    manifests = {}
+    for path in sorted(inventory):
+        suffix = path.suffix.lower()
+        if suffix == ".py":
+            required.add("bandit")
+        if opengrep_source(path):
+            required.add("opengrep")
+        locks = MANIFEST_LOCKS.get(path.name)
+        if locks is None and re.fullmatch(r"requirements(?:[-_.][^/]+)?\.(?:in|txt)", path.name):
+            locks = PYTHON_LOCKS
+        if locks is None and suffix in {".csproj", ".fsproj", ".vbproj"}:
+            locks = ("packages.lock.json",)
+        if locks is not None or path.name in DEPENDENCY_LOCKS:
+            required.add("osv-scanner")
+        if locks is not None:
+            manifests[path.as_posix()] = {path.with_name(lock).as_posix() for lock in locks if path.with_name(lock) in inventory}
+    return sorted(required), manifests
+
+
+def opengrep_source(path):
+    return path.suffix.lower() in OTHER_SOURCE_SUFFIXES or path.name in {"Makefile", "Dockerfile"}
+
+
+def tracked_export_paths(repo, head="HEAD"):
+    return sorted(os.fsdecode(p) for p in rc.git(repo, "ls-tree", "-r", "--name-only", "-z", head).split(b"\0") if p)
+
+
 def scanner_argv(name, binary, root, clone, head):
     if name == "osv-scanner":
         offline = ["--offline", "--offline-vulnerabilities"] if rc.env_value("OSV_DB") else []
-        return [binary, "scan", "source", "--recursive", "--no-ignore", "--allow-no-lockfiles", *offline,
+        return [binary, "scan", "source", "--recursive", "--no-ignore", "--allow-no-lockfiles", "--all-packages", *offline,
                 "--config", str(root / "osv-scanner.toml"), "--format", "json", "--output-file", str(root / "results.json"), str(clone)]
     if name == "bandit":
         return [binary, "--recursive", "--ini", str(root / "bandit.ini"), "--ignore-nosec", "--quiet",
                 "--format", "json", "--output", str(root / "results.json"), str(clone)]
+    if name == "opengrep":
+        return [binary, "scan", "--config", str(root / "opengrep.yml"), "--disable-version-check",
+                "--disable-nosem", "--no-git-ignore", "--x-ignore-semgrepignore-files", "--max-target-bytes=0",
+                "--no-rewrite-rule-ids", "--json", "--output", str(root / "results.json"), "--error", "."]
     if name == "gitleaks":
         return [binary, "git", str(clone), "--config", str(root / "gitleaks.toml"), "--gitleaks-ignore-path", str(root),
                 "--ignore-gitleaks-allow", "--redact", "--no-banner", "--exit-code", "1",
@@ -725,11 +897,18 @@ def scanner_argv(name, binary, root, clone, head):
             "--no-verification", "--no-ignore-tag", "--fail", "--fail-on-scan-errors", "--no-color"]
 
 
+def scanner_environment(name, root):
+    env = rc.safe_environment(root / "home", Path("/usr/bin"))
+    if name == "opengrep":
+        Path(env["XDG_CONFIG_HOME"]).mkdir(mode=0o700)
+    return env
+
+
 def require_supported_flags(name, binary, timeout):
     with tempfile.TemporaryDirectory(prefix="scanner-") as tmp:
         root = Path(tmp)
-        env = rc.safe_environment(root / "home", Path("/usr/bin"))
-        subcommand = {"osv-scanner": ["scan", "source"], "bandit": []}.get(name, ["git"])
+        env = scanner_environment(name, root)
+        subcommand = {"osv-scanner": ["scan", "source"], "bandit": [], "opengrep": ["scan"]}.get(name, ["git"])
         _, output = rc.command([binary, *subcommand, "--help"], root, env, timeout)
         argv = scanner_argv(name, binary, root, root / "export", "HEAD")
     text = output.decode(errors="replace")
@@ -739,15 +918,15 @@ def require_supported_flags(name, binary, timeout):
         raise rc.AuditError("scanner-unsupported", name + " lacks " + " ".join(missing))
 
 
-def scan_export(attempt, name, receipt, timeout, repo):
-    result = {"name": name, "export_head": receipt["export_head"], "export_tree": receipt["export_tree"],
+def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, accepted_advisories=frozenset()):
+    result = {"name": name, "export_head": export_identity["export_head"], "export_tree": export_identity["export_tree"],
               "outcome": "INCOMPLETE", "version": None}
     try:
         binary = scanner_binary(name, repo)
         with tempfile.TemporaryDirectory(prefix="scanner-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             clone = root / "export"
-            env = rc.safe_environment(root / "home", Path("/usr/bin"))
+            env = scanner_environment(name, root)
             code, version = rc.command([binary, "version" if name == "gitleaks" else "--version"], root, env, timeout)
             require(code == 0 and version.strip(), "scanner-version")
             result["version"] = version.decode(errors="replace").strip().splitlines()[0]
@@ -758,13 +937,16 @@ def scan_export(attempt, name, receipt, timeout, repo):
             result["binary_sha256"] = rc.sha256(Path(binary).read_bytes())
             # Clone objects independently, then check out exactly the receipt commit.
             rc.git(root, "clone", "-q", "--no-local", "--no-checkout", str(attempt / "export"), str(clone))
-            rc.git(clone, "checkout", "-q", "--detach", receipt["export_head"])
-            require(rc.git(clone, "rev-parse", "HEAD^{tree}").decode().strip() == receipt["export_tree"], "scanner-tree")
+            rc.git(clone, "checkout", "-q", "--detach", export_identity["export_head"])
+            require(rc.git(clone, "rev-parse", "HEAD^{tree}").decode().strip() == export_identity["export_tree"], "scanner-tree")
             before = rc.inventory_digest(clone)
             if name == "gitleaks":
                 (root / "gitleaks.toml").write_text('[extend]\nuseDefault = true\n')
             if name == "bandit":
                 (root / "bandit.ini").write_text("[bandit]\n")
+            if name == "opengrep":
+                (root / "opengrep.yml").write_bytes(OPENGREP_RULES)
+                result["rules_sha256"] = rc.sha256(OPENGREP_RULES)
             if name == "osv-scanner":
                 (root / "osv-scanner.toml").write_text("")
                 database = rc.env_value("OSV_DB")
@@ -772,25 +954,45 @@ def scan_export(attempt, name, receipt, timeout, repo):
                 if database:
                     require(Path(database).is_dir(), "scanner-database-missing")
                     env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(Path(database).resolve())
-            code, output = rc.command(scanner_argv(name, binary, root, clone, receipt["export_head"]), root, env, timeout)
+            cwd = clone if name == "opengrep" else root
+            code, output = rc.command(scanner_argv(name, binary, root, clone, export_identity["export_head"]), cwd, env, timeout)
             require(code != 124, "scanner-timeout")
             require(not (name == "osv-scanner" and b"no offline version of the OSV database" in output), "scanner-database-missing")
             require(code in ({0, 183} if name == "trufflehog" else {0, 1}), "scanner-exit-code")
             reported = None
+            coverage_error = None
             if name == "osv-scanner":
                 report = root / "results.json"
-                result["advisories"] = osv_advisories(read_json(report), clone)
+                data = read_json(report)
+                result["advisories"] = osv_advisories(data, clone, accepted_advisories)
+                result["coverage"] = "covered" if any(source["packages"] for source in data["results"]) else "uncovered"
                 reported = bool(result["advisories"])
                 finding = any(a["blocking"] for a in result["advisories"])
                 result["output_sha256"] = rc.sha256(report.read_bytes())
-            elif name == "bandit":
+                _, manifests = scanner_requirements(tracked_export_paths(clone))
+                scanned_locks = {(clone / source["source"]["path"]).resolve().relative_to(clone).as_posix()
+                                 for source in data["results"] if source["packages"]}
+                if any(not locks for locks in manifests.values()):
+                    coverage_error = "dependency-lock-missing"
+                elif any(not (locks & scanned_locks or Path(path).name == "go.mod" and path in scanned_locks)
+                         for path, locks in manifests.items()):
+                    coverage_error = "dependency-lock-unscanned"
+            elif name in APPSEC_SCANNERS:
                 report = root / "results.json"
                 try:
                     data = read_json(report)
                 except (OSError, ValueError) as error:
                     raise rc.AuditError("scanner-report") from error
-                result["findings"] = bandit_findings(data, clone)
-                reported, finding = bool(result["findings"]), False
+                appsec = appsec if appsec is not None else rc.Scanner([])
+                if name == "bandit":
+                    result["findings"] = bandit_findings(data, clone, appsec)
+                    scanned = data["metrics"].keys() - {"_totals"}
+                else:
+                    result["findings"] = opengrep_findings(data, clone, appsec)
+                    scanned = data["paths"]["scanned"]
+                result["coverage"] = "checked" if scanned else "not supported"
+                reported = bool(result["findings"])
+                finding = any(not f["reviewed"] for f in appsec.findings)
                 result["output_sha256"] = rc.sha256(report.read_bytes())
             elif name == "gitleaks":
                 report = root / "results.json"
@@ -807,6 +1009,18 @@ def scan_export(attempt, name, receipt, timeout, repo):
                 result["output_sha256"] = rc.sha256(output)
             require(rc.inventory_digest(clone) == before, "scanner-mutated")
             require((finding if reported is None else reported) or code == 0, "scanner-exit-code")
+            if not finding and name in APPSEC_SCANNERS:
+                paths = tracked_export_paths(clone)
+                supported = {".py"} if name == "bandit" else OPENGREP_SUFFIXES
+                expected = {p for p in paths if Path(p).suffix.lower() in supported}
+                require(name != "opengrep" or all(p in expected or not opengrep_source(Path(p)) for p in paths),
+                        "scanner-language-unsupported")
+                covered = {((clone / p).resolve()).relative_to(clone).as_posix() for p in scanned}
+                require(expected <= covered, "scanner-coverage-review-required")
+            if coverage_error and not finding:
+                result["coverage"] = "incomplete"
+                raise rc.AuditError(coverage_error)
+            require(result.get("coverage") != "uncovered", "scanner-coverage-review-required")
             result["outcome"] = "FAIL" if finding else "PASS"
             if finding:
                 result["reason"] = "scanner-findings"
@@ -817,7 +1031,7 @@ def scan_export(attempt, name, receipt, timeout, repo):
     return result
 
 
-def osv_advisories(data, clone):
+def osv_advisories(data, clone, accepted_advisories=frozenset()):
     require(isinstance(data, dict) and isinstance(data.get("results"), list), "scanner-report")
     advisories = []
     for source in data["results"]:
@@ -827,17 +1041,20 @@ def osv_advisories(data, clone):
         require(path.is_relative_to(base), "scanner-report")
         for row in source["packages"]:
             require(isinstance(row, dict) and isinstance(row.get("package"), dict)
-                    and all(isinstance(row["package"].get(k), str) for k in ("name", "version", "ecosystem"))
-                    and isinstance(row.get("groups"), list) and isinstance(row.get("vulnerabilities"), list), "scanner-report")
+                    and all(isinstance(row["package"].get(k), str) for k in ("name", "version", "ecosystem")), "scanner-report")
+            if "groups" not in row and "vulnerabilities" not in row:
+                continue
+            require(isinstance(row.get("groups"), list) and isinstance(row.get("vulnerabilities"), list), "scanner-report")
             package = row["package"]
             vulnerabilities = {}
             for vulnerability in row["vulnerabilities"]:
                 require(isinstance(vulnerability, dict) and isinstance(vulnerability.get("id"), str)
                         and isinstance(vulnerability.get("affected", []), list), "scanner-report")
                 vulnerabilities[vulnerability["id"]] = vulnerability
-            require({i for group in row["groups"] if isinstance(group, dict) and isinstance(group.get("ids"), list)
+            groups = row["groups"]
+            require({i for group in groups if isinstance(group, dict) and isinstance(group.get("ids"), list)
                      for i in group["ids"]} == set(vulnerabilities), "scanner-report")
-            for group in row["groups"]:
+            for group in groups:
                 require(isinstance(group, dict) and isinstance(group.get("ids"), list) and group["ids"]
                         and all(i in vulnerabilities for i in group["ids"])
                         and isinstance(group.get("max_severity", ""), str), "scanner-report")
@@ -855,39 +1072,158 @@ def osv_advisories(data, clone):
                 labels = {str((m.get("database_specific") or {}).get("severity", "")).upper() for m in members
                           if isinstance(m.get("database_specific") or {}, dict)}
                 severe = score >= 7.0 or bool(labels & OSV_BLOCKING_SEVERITIES)
+                critical = score >= 9.0 or "CRITICAL" in labels
+                accepted = severe and not critical and not fixed and set(group["ids"]) <= accepted_advisories
                 advisories.append({"ids": sorted(group["ids"]), "aliases": sorted(map(str, group.get("aliases") or [])),
                                    "path": path.relative_to(base).as_posix(), "ecosystem": package["ecosystem"],
                                    "package": package["name"], "version": package["version"],
                                    "max_severity": group.get("max_severity", ""), "fixed": fixed,
-                                   "blocking": severe and bool(fixed)})
+                                   "blocking": severe and not accepted, **({"owner_accepted": True} if accepted else {})})
     return advisories
 
 
-def bandit_findings(data, clone):
+def bandit_findings(data, clone, scanner):
     require(isinstance(data, dict) and isinstance(data.get("results"), list) and isinstance(data.get("errors"), list), "scanner-report")
     if data["errors"]:
         raise rc.AuditError("scanner-error", f"bandit could not scan {len(data['errors'])} files")
+    metrics = data.get("metrics")
+    require(isinstance(metrics, dict) and "_totals" in metrics, "scanner-report")
     findings, base = [], clone.resolve()
     for row in data["results"]:
         require(isinstance(row, dict) and isinstance(row.get("filename"), str)
-                and all(isinstance(row.get(k), str) for k in ("test_id", "test_name"))
+                and isinstance(row.get("test_id"), str) and re.fullmatch(r"B\d{3}", row["test_id"])
+                and isinstance(row.get("test_name"), str)
                 and type(row.get("line_number")) is int and row["line_number"] > 0
                 and all(isinstance(row.get(k), str) and row[k] in BANDIT_LEVELS for k in ("issue_severity", "issue_confidence")), "scanner-report")
         path = Path(row["filename"]).resolve()
-        require(path.is_relative_to(base), "scanner-report")
-        findings.append({"test_id": row["test_id"], "test_name": row["test_name"], "path": path.relative_to(base).as_posix(),
-                         "line": row["line_number"], "severity": row["issue_severity"], "confidence": row["issue_confidence"]})
+        require(path.is_relative_to(base) and path.is_file() and row["filename"] in metrics, "scanner-report")
+        relative = path.relative_to(base).as_posix()
+        finding = {"test_id": row["test_id"], "test_name": scanner.safe_path(row["test_name"]), "path": scanner.safe_path(relative),
+                   "line": row["line_number"], "severity": row["issue_severity"], "confidence": row["issue_confidence"]}
+        if finding["severity"] == finding["confidence"] == "HIGH":
+            identity = rc.canonical_json({key: value for key, value in row.items() if key != "filename"})
+            scanner.add("export", "application security", "bandit-" + row["test_id"].lower(), relative,
+                        line=finding["line"], value=identity, source_sha256=rc.sha256(path.read_bytes()))
+        findings.append(finding)
     return sorted(findings, key=lambda f: (f["path"], f["line"], f["test_id"]))
 
 
-def scan_bindings(attempt, receipt, selection):
-    results = read_json(attempt / "scanners.json")
-    require(isinstance(results, list), "scanner-results")
+def opengrep_findings(data, clone, scanner):
+    require(isinstance(data, dict) and isinstance(data.get("results"), list)
+            and isinstance(data.get("errors"), list) and isinstance(data.get("paths"), dict)
+            and isinstance(data["paths"].get("scanned"), list), "scanner-report")
+    require(not data["errors"], "scanner-error")
+    scanned = data["paths"]["scanned"]
+    require(all(isinstance(path, str) and path for path in scanned), "scanner-report")
+    base = clone.resolve()
+    scanned = {(base / path).resolve() for path in scanned}
+    require(all(path.is_relative_to(base) and path.is_file() for path in scanned), "scanner-report")
+    findings = []
+    for row in data["results"]:
+        require(isinstance(row, dict) and isinstance(row.get("check_id"), str)
+                and re.fullmatch(r"[a-z][a-z0-9._-]*", row["check_id"]) and isinstance(row.get("path"), str)
+                and isinstance(row.get("start"), dict) and isinstance(row.get("extra"), dict), "scanner-report")
+        rule, start, severity = row["check_id"], row["start"], row["extra"].get("severity")
+        path = (base / row["path"]).resolve()
+        require(path in scanned and all(type(start.get(k)) is int and start[k] > 0 for k in ("line", "col"))
+                and severity in ("ERROR", "WARNING", "INFO"), "scanner-report")
+        relative = path.relative_to(base).as_posix()
+        findings.append({"rule_id": scanner.safe_path(rule), "path": scanner.safe_path(relative),
+                         "line": start["line"], "severity": severity})
+        if severity == "ERROR":
+            identity = rc.canonical_json([rule, start["line"], start["col"], rc.sha256(OPENGREP_RULES)])
+            scanner.add("export", "application security", "opengrep-" + rule, relative,
+                        line=start["line"], value=identity, source_sha256=rc.sha256(path.read_bytes()))
+    return sorted(findings, key=lambda f: (f["path"], f["line"], f["rule_id"]))
+
+
+def scanner_result_passed(result):
+    return result.get("outcome") == "PASS" and (result["name"] != "osv-scanner" or result.get("coverage") == "covered")
+
+
+def coverage_gaps(required, results):
+    require(isinstance(results, list) and all(isinstance(r, dict) and isinstance(r.get("name"), str)
+            and r["name"] in SCANNERS and r.get("outcome") in ("PASS", "FAIL", "INCOMPLETE") for r in results),
+            "scanner-results")
+    by_name = {result["name"]: result for result in results}
+    gaps = {}
+    for name in required:
+        result = by_name.get(name)
+        if result is None:
+            gaps[name] = "scanner-missing"
+        elif result["outcome"] != "FAIL" and (not scanner_result_passed(result)
+                or name in APPSEC_SCANNERS and result.get("coverage") != "checked"):
+            gaps[name] = result.get("reason", "scanner-coverage-review-required")
+    return gaps
+
+
+def owner_coverage_acceptance(denylist, tree, gaps, scanner):
+    if not gaps:
+        return None
+    raw = denylist.read_bytes()
+    if not raw.lstrip().startswith(b"{"):
+        return None
+    policy = json.loads(raw, object_pairs_hook=rc.unique_json_object)
+    acceptance = policy.get("coverage_acceptance")
+    if acceptance is None:
+        return None
+    require(isinstance(acceptance, dict) and set(acceptance) == {"id", "export_tree", "gaps"}
+            and isinstance(acceptance["id"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", acceptance["id"])
+            and isinstance(acceptance["export_tree"], str) and re.fullmatch(r"[a-f0-9]{40,64}", acceptance["export_tree"])
+            and isinstance(acceptance["gaps"], dict) and acceptance["gaps"]
+            and all(name in SCANNERS and isinstance(reason, str) and re.fullmatch(r"[a-z0-9-]+", reason)
+                    for name, reason in acceptance["gaps"].items()), "coverage-acceptance-invalid")
+    if acceptance["export_tree"] == tree and acceptance["gaps"] == gaps:
+        require(reference_denylist(denylist, scanner)["sha256"] == rc.sha256(raw), "denylist-not-reference")
+        return scanner.safe_path(acceptance["id"])
+    return None
+
+
+def owner_advisory_acceptance(denylist, tree, scanner):
+    raw = denylist.read_bytes()
+    if not raw.lstrip().startswith(b"{"):
+        return frozenset()
+    acceptance = json.loads(raw, object_pairs_hook=rc.unique_json_object).get("advisory_acceptance")
+    if acceptance is None:
+        return frozenset()
+    require(isinstance(acceptance, dict) and set(acceptance) == {"export_tree", "advisories"}
+            and isinstance(acceptance["export_tree"], str) and re.fullmatch(r"[a-f0-9]{40,64}", acceptance["export_tree"])
+            and isinstance(acceptance["advisories"], list) and acceptance["advisories"]
+            and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}", i) for i in acceptance["advisories"]),
+            "advisory-acceptance-invalid")
+    if acceptance["export_tree"] != tree:
+        return frozenset()
+    require(reference_denylist(denylist, scanner)["sha256"] == rc.sha256(raw), "denylist-not-reference")
+    return frozenset(acceptance["advisories"])
+
+
+def approval_coverage(args, attempt, results):
+    export = attempt / "export"
+    required, manifests = scanner_requirements(tracked_export_paths(export))
+    gaps = coverage_gaps(required, results)
+    osv = next((r for r in results if r["name"] == "osv-scanner"), None)
+    owner_accepted = {i for a in (osv or {}).get("advisories", []) if a.get("owner_accepted") for i in a["ids"]}
+    if owner_accepted:
+        tree = rc.export_identity(export)["export_tree"]
+        require(owner_accepted <= owner_advisory_acceptance(args.denylist, tree, args.redactor), "advisory-acceptance-stale")
+    if any(not locks for locks in manifests.values()) and osv and osv["outcome"] == "PASS":
+        gaps["osv-scanner"] = "dependency-lock-missing"
+    if gaps:
+        require(set(gaps) <= {r["name"] for r in results if r["outcome"] == "INCOMPLETE"}
+                and any(r["name"] in SECRET_SCANNERS and scanner_result_passed(r) for r in results)
+                and owner_coverage_acceptance(args.denylist, rc.export_identity(export)["export_tree"], gaps, args.redactor),
+                "coverage-required")
+    return gaps
+
+
+def scan_bindings(results, receipt, selection, accepted):
     require(sorted(r["name"] for r in results) == sorted(selection) and len(set(selection)) == len(selection)
             and set(selection) <= set(SCANNERS), "scanner-selection")
     for result in results:
-        require(result.get("outcome") == "PASS" and result.get("export_head") == receipt["export_head"]
-                and result.get("export_tree") == receipt["export_tree"] and result.get("version"), "scanner-not-pass")
+        usable = (scanner_result_passed(result) and result.get("version")) or (
+            result["name"] in accepted and result["outcome"] == "INCOMPLETE")
+        require(usable and result.get("export_head") == receipt["export_head"]
+                and result.get("export_tree") == receipt["export_tree"], "scanner-not-pass")
     return [{"name": r["name"], "result_sha256": rc.sha256(rc.canonical_json(r))} for r in sorted(results, key=lambda r: r["name"])]
 
 
@@ -915,6 +1251,25 @@ def target_value(repo, target):
     return target
 
 
+def refuse_source_target(repo, run, target):
+    source_urls = []
+    if (run / "source.json").is_file():
+        source_urls.extend((read_json(run / "source.json")["url"], str(run / "mirror.git")))
+    source_remotes = {"origin"}
+    for entry in os.fsdecode(rc.git(repo, "config", "--null", "--list")).split("\0"):
+        key, _, value = entry.partition("\n")
+        if key == "remote.pushdefault" or re.fullmatch(r"branch\..+\.(?:remote|pushremote)", key):
+            source_remotes.add(value)
+    remotes = set(rc.git(repo, "remote").decode().splitlines())
+    for remote in sorted(source_remotes & remotes):
+        for flags in ((), ("--push",)):
+            source_urls.extend(os.fsdecode(rc.git(repo, "remote", "get-url", "--all", *flags, remote)).splitlines())
+    git_dirs = rc.git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    source_keys = {repo, *(Path(path).resolve() for path in os.fsdecode(git_dirs).splitlines())}
+    source_keys.update(repository_key(repo, url) for url in source_urls)
+    require(repository_key(repo, target) not in source_keys, "target-is-source")
+
+
 def public_head(repo, target, ref, timeout, credentials):
     rows = [row.split("\t") for row in rc.git(repo, "ls-remote", "--refs", target, ref, timeout=timeout, credentials=credentials).decode().splitlines()]
     named = [row for row in rows if row[-1] == ref]
@@ -925,30 +1280,32 @@ def public_head(repo, target, ref, timeout, credentials):
     return named[0][0]
 
 
-def reference_denylist(denylist):
+def reference_denylist(denylist, scanner):
     path = Path.home() / ".coldlocker" / "release-denylist.sha256"
     raw = denylist.read_bytes()
     entries = rc.load_terms(denylist)
     patterns = sum(isinstance(entry, dict) for entry in entries)
     used = {"path": str(denylist), "sha256": rc.sha256(raw), "terms": len(entries) - patterns, "patterns": patterns}
-    described = "%s (sha256 %s, %d terms, %d patterns)" % (used["path"], used["sha256"], used["terms"], used["patterns"])
+    described = "%s (sha256 %s, %d terms, %d patterns)" % (
+        scanner.safe_path(used["path"]), used["sha256"], used["terms"], used["patterns"])
+    reference_path = scanner.safe_path(str(path))
     try:
         reference = path.read_text(encoding="ascii").strip()
     except (OSError, ValueError):
         rc.explain("this host has no reference denylist hash at %s; the owner writes the reference denylist's sha256 there. "
-                   "Denylist given: %s" % (path, described))
+                   "Denylist given: %s" % (reference_path, described))
         raise rc.AuditError("denylist-reference-missing") from None
     if not re.fullmatch(r"[a-f0-9]{64}", reference):
-        rc.explain("%s must hold one sha256 (64 lowercase hex characters)" % path)
+        rc.explain("%s must hold one sha256 (64 lowercase hex characters)" % reference_path)
         raise rc.AuditError("denylist-reference-invalid")
     if used["sha256"] != reference:
         rc.explain("denylist %s is not this host's reference denylist (sha256 %s from %s); pass the reference file the export used"
-                   % (described, reference, path))
+                   % (described, reference, reference_path))
         raise rc.AuditError("denylist-not-reference")
     return used
 
 
-def check_branch_protection(target, ref, timeout):
+def check_branch_protection(target, ref, timeout, scanner):
     match = rc.GITHUB_REPOSITORY.fullmatch(target)
     if not match:
         return
@@ -957,7 +1314,8 @@ def check_branch_protection(target, ref, timeout):
         rc.explain("%s %s requires the status check(s) %s and applies them to admins, so GitHub will refuse the guarded push. "
                    "The owner chooses one way out: turn off 'Do not allow bypassing the above settings' for that branch "
                    "(the owner's push then lands and the checks run on it afterwards), or remove the required check. "
-                   "Then rerun approve." % (match[1], ref, ", ".join(checks)))
+                   "Then rerun approve." % (scanner.safe_path(match[1]), scanner.safe_path(ref),
+                                            ", ".join(scanner.safe_path(check) for check in checks)))
         raise rc.AuditError("target-requires-checks")
 
 
@@ -973,20 +1331,57 @@ def push_command(run, record):
     return ["git", "-C", str(run / "release.git"), "push", *lease, "public", record["release_head"] + ":" + record["ref"]]
 
 
-def stage_release(attempt, run, receipt, target, ref, expected, timeout, credentials):
-    head, body = release_commit(attempt / "export", receipt, expected)
+def push_instructions(run, record, scanner):
+    push = push_command(run, record)
+    if any(scanner.contains_derived_identity(arg) for arg in push):
+        template = push_command(Path("PRIVATE_RUN_DIRECTORY"), {**record, "ref": "PRIVATE_REF"})
+        return {"next": "substitute the private run directory and ref from approval.json into " + shlex.join(template)}
+    return {"push": push, "next": shlex.join(push)}
+
+
+def stage_release(repo, attempt, run, receipt, target, ref, expected, timeout, credentials):
     release = run / "release.git"
     shutil.rmtree(release, ignore_errors=True)
     rc.git(run, "init", "-q", "--bare", str(release))
     rc.git(release, "fetch", "-q", "--no-tags", str(attempt / "export"), "HEAD")
     require(rc.git(release, "rev-parse", "FETCH_HEAD").decode().strip() == receipt["export_head"], "export-ancestry")
-    if body is not None:
-        rc.git(release, "fetch", "-q", "--no-tags", target, ref, timeout=timeout, credentials=credentials)
-        require(rc.git(release, "rev-parse", "FETCH_HEAD").decode().strip() == expected, "target-moved")
-        require(rc.git(release, "hash-object", "-w", "-t", "commit", "--stdin", input=body).decode().strip() == head, "export-ancestry")
+    if "upstream_base" in receipt:
+        rc.git(release, "fetch", "-q", "--no-tags", str(repo), receipt["source_head"], timeout=timeout)
+        head = contribution_head(release, receipt)
+    else:
+        head, body = release_commit(attempt / "export", receipt, expected)
+        if body is not None:
+            rc.git(release, "fetch", "-q", "--no-tags", target, ref, timeout=timeout, credentials=credentials)
+            require(rc.git(release, "rev-parse", "FETCH_HEAD").decode().strip() == expected, "target-moved")
+            require(rc.git(release, "hash-object", "-w", "-t", "commit", "--stdin", input=body).decode().strip() == head, "export-ancestry")
     rc.git(release, "update-ref", "refs/heads/release", head)
+    rc.git(release, "symbolic-ref", "HEAD", "refs/heads/release")
     rc.git(release, "remote", "add", "public", target)
     return head
+
+
+def staged_gate(release, target, ref, head, expected, args, scanner, *, contribution=False, missing_repo=False, first_release=False):
+    scanner.history(release, published=True)
+    findings = [f for f in scanner.findings if not (f.get("reviewable") or f["reviewed"])]
+    if findings:
+        failed = any(f["category"] != "coverage" and f["kind"] not in rc.INCOMPLETE_KINDS for f in findings)
+        result = {"outcome": "FAIL" if failed else "INCOMPLETE", "reasons": sorted({f["kind"] for f in findings})}
+        rc.print_fail_findings({**result, "findings": findings})
+        return result
+    if missing_repo:
+        return None
+    raw = rc.git(release, "ls-remote", "--symref", target, timeout=args.timeout, credentials=args.use_git_credentials)
+    rows = [line.split("\t") for line in raw.decode().splitlines()]
+    if first_release:
+        require(not rows, "first-release-target-not-empty")
+    require([oid for oid, name in rows if name == ref] == ([] if expected is None else [expected]), "target-moved")
+    follows_ref = ["ref: " + ref, "HEAD"] in rows
+    projected = [[head if name == "HEAD" and follows_ref and not oid.startswith("ref: ") else oid, name]
+                 for oid, name in rows if name != ref]
+    tags = rc.published_tags(release, target, ref, head, [*projected, [head, ref]], args.timeout, args.use_git_credentials,
+                             contribution=contribution)
+    require(all(scanner.safe_path(tag) == tag for tag in tags), "published-extra-refs")
+    return None
 
 
 def guard_records_root():
@@ -1056,9 +1451,11 @@ def check_approval(record, args, repo, attempt, receipt):
     require(record["receipt_sha256"] == receipt["receipt_sha256"]
             and record.get("source_head") == receipt["source_head"]
             and record.get("source_tree") == receipt["source_tree"], "approval-receipt")
+    require(matches_verification_request(args, receipt), "approved-verification-policy-mismatch")
     selection = [r["name"] for r in record["scanners"]]
-    require(scan_bindings(attempt, receipt, selection) == record["scanners"], "approval-scanners")
-    require(any(name in SECRET_SCANNERS for name in selection), "scanners-required")
+    scans = read_json(attempt / "scanners.json")
+    accepted = approval_coverage(args, attempt, scans)
+    require(scan_bindings(scans, receipt, selection, accepted) == record["scanners"], "approval-scanners")
     require(record["allowlist"] == read_json(attempt / "allowlist.json"), "approval-allowlist")
     require(record.get("recipe") == recipe_of(read_json(attempt / "manifest.json")), "approval-recipe")
     require(record.get("changes_sha256") == attempt_changes(attempt), "approval-changes")
@@ -1068,11 +1465,30 @@ def check_approval(record, args, repo, attempt, receipt):
     rc.git(repo, "check-ref-format", args.ref)
     expected = record["expected_public_head"]
     require(expected is None or isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{40,64}", expected), "approval-lease")
-    release = release_commit(attempt / "export", receipt, expected)[0]
+    if args.refresh_from is not None:
+        require("upstream_base" not in receipt, "refresh-contribution")
+        require(args.refresh_from == expected, "target-moved")
+    release = (contribution_head(repo, receipt) if "upstream_base" in receipt
+               else release_commit(attempt / "export", receipt, expected)[0])
     require(record.get("release_head") == release, "approval-invalid")
-    current = public_head(attempt / "export", record["target"], args.ref, args.timeout, args.use_git_credentials)
+    if "first_release_repository_id" in record:
+        require(expected is None and "upstream_base" not in receipt, "approval-invalid")
+        require_first_release_destination(args, record)
+        current = first_release_head(args, attempt / "export", record["target"], head=release)
+    else:
+        current = public_head(attempt / "export", record["target"], args.ref, args.timeout, args.use_git_credentials)
     require(current in (expected, release), "target-moved")
     return expected, current == release
+
+
+def contribution_head(repo, receipt):
+    head = receipt["source_head"]
+    commit = rc.git(repo, "--no-replace-objects", "cat-file", "commit", head)
+    headers = commit.split(b"\n\n", 1)[0].splitlines()
+    require(headers[0] == b"tree " + receipt["export_tree"].encode(), "contribution-tree-mismatch")
+    parents = [header[7:] for header in headers if header.startswith(b"parent ")]
+    require(parents == [receipt["upstream_base"].encode()], "upstream-base-mismatch")
+    return head
 
 
 def release_commit(export, receipt, parent):
@@ -1095,7 +1511,18 @@ def gate_error(text):
     return None
 
 
-def final_gate(args, reports, target, manifest, head, tree):
+def gate_verification_flags(receipt):
+    policy = rc.receipt_verification_policy(receipt)
+    return [*(["--verify-backend", "coldbox"] if policy["backend"] == "coldbox" else []),
+            *(["--allow-host-fallback"] if policy["allow_host_fallback"] else [])]
+
+
+def matches_verification_request(args, receipt):
+    return args.verify_backend == "host" or rc.receipt_verification_policy(receipt) == {
+        "backend": args.verify_backend, "allow_host_fallback": args.allow_host_fallback}
+
+
+def final_gate(args, reports, target, manifest, head, tree, *, contribution=False, verification_flags=(), release_tag_ref=None):
     with tempfile.TemporaryDirectory(prefix="final-gate-") as tmp:
         clone = Path(tmp) / "published"
         try:
@@ -1105,15 +1532,20 @@ def final_gate(args, reports, target, manifest, head, tree):
             return {"outcome": "INCOMPLETE", "report": None, "error": "published-clone-failed"}
         argv = [str(clone), "--denylist", str(args.denylist), "--reports", str(reports), "--verify",
                 "--timeout", str(args.timeout), "--published-target", target, args.ref, "--manifest", str(manifest),
-                "--expected-export", head, tree,
+                "--expected-export", head, tree, *verification_flags,
                 *(flag for name in args.private_repo for flag in ("--private-repo", name)),
                 *(["--use-git-credentials"] if args.use_git_credentials else [])]
         output, errors = io.StringIO(), io.StringIO()
+        options = {"source_terms": args.redactor.derived_terms} if hasattr(args, "redactor") else {}
+        if contribution:
+            options["contribution"] = True
         with redirect_stdout(output), redirect_stderr(errors):
-            code = rc.main(argv)
+            code = rc.main(argv, **options)
         sys.stderr.write(errors.getvalue())
     lines = output.getvalue().splitlines()
     summary = json.loads(lines[0]) if lines else {}
+    if code == 0 and release_tag_ref is not None:
+        require(summary["published_target"]["tags"] == [release_tag_ref], "published-extra-refs")
     error = gate_error(errors.getvalue() + "\n" + output.getvalue()) if code else None
     return {"outcome": {0: "PASS", 1: "FAIL"}.get(code, "INCOMPLETE"), "report": summary.get("report"),
             **({"error": error} if error else {}),
@@ -1151,7 +1583,7 @@ class GitHub:
 
     def gh(self, timeout, *argv):
         return subprocess.run(["gh", *argv], capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout,
-                              env={**os.environ, "GH_HOST": "github.com"})
+                              env={**os.environ, "GH_HOST": "github.com"}, start_new_session=True)
 
     def repositories(self, owner, timeout):
         result = self.gh(timeout, "repo", "list", owner, "--limit", "1000", "--json", "nameWithOwner", "--jq", ".[].nameWithOwner")
@@ -1174,16 +1606,80 @@ class GitHub:
                    for c in rule.get("parameters", {}).get("required_status_checks", [])]
         return sorted(set(checks))
 
-    def visibility(self, name, timeout):
-        result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "GET", "repos/" + name, "--jq", ".visibility")
-        require(result.returncode == 0, "github-unreadable")
-        value = result.stdout.decode().strip().upper()
+    def visibility(self, name, timeout, *, allow_missing=False):
+        result = self.repository(name, timeout, ".visibility", allow_missing=allow_missing)
+        if result is None:
+            return None
+        value = result.decode().strip().upper()
         require(value in {"PUBLIC", "PRIVATE"}, "target-visibility")
         return value
+
+    def repository(self, name, timeout, fields, *, allow_missing=False):
+        result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "GET", "repos/" + name, "--jq", fields)
+        if (allow_missing and result.returncode == 1
+                and result.stderr.removesuffix(b"\n") == b"gh: Not Found (HTTP 404)"):
+            if not result.stdout:
+                return None
+            try:
+                body = json.loads(result.stdout)
+            except ValueError:
+                body = None
+            if (isinstance(body, dict) and body.keys() <= {"message", "documentation_url", "status"}
+                    and body.get("message") == "Not Found" and body.get("status", "404") == "404"):
+                return None
+        require(result.returncode == 0, "github-unreadable")
+        return result.stdout
+
+    def set_visibility(self, repository_id, value, timeout):
+        result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "PATCH", "repositories/%d" % repository_id,
+                         "-f", "visibility=" + value, "--jq", ".visibility")
+        require(result.returncode == 0, "github-visibility-failed")
+
+    def is_private(self, repository_id, timeout):
+        result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "GET", "repositories/%d" % repository_id,
+                         "--jq", ".private")
+        return result.returncode == 0 and result.stdout.strip() == b"true"
+
+    def create_private(self, name, timeout):
+        require(self.gh(timeout, "repo", "create", name, "--private").returncode == 0, "github-create-failed")
 
 
 GITHUB = GitHub()
 GITHUB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9_.-]+")
+
+
+def first_release_destination(target, ref, timeout, *, allow_missing=False):
+    match = rc.GITHUB_REPOSITORY.fullmatch(target)
+    require(match and GITHUB_NAME.fullmatch(match[1]), "first-release-github-target-required")
+    name = match[1]
+    response = GITHUB.repository(name, timeout, "{id, full_name, visibility, default_branch}", allow_missing=allow_missing)
+    if response is None:
+        return None
+    destination = json.loads(response)
+    require(type(destination["id"]) is int and destination["id"] > 0, "github-unreadable")
+    require(destination["full_name"].casefold() == name.casefold(), "target-moved")
+    require("refs/heads/" + destination["default_branch"] == ref, "first-release-default-branch")
+    require(destination["visibility"] in {"private", "public"}, "target-visibility")
+    return destination
+
+
+def require_first_release_destination(args, record):
+    destination = first_release_destination(record["target"], record["ref"], args.timeout)
+    require(destination["id"] == record["first_release_repository_id"], "target-moved")
+    require(destination["visibility"] == "private", "first-release-target-not-private")
+
+
+def first_release_head(args, repo, target, *, head, release_tag_ref=None):
+    raw = rc.git(repo, "ls-remote", "--symref", target, timeout=args.timeout, credentials=args.use_git_credentials)
+    rows = [line.split("\t") for line in raw.decode().splitlines()]
+    if not rows:
+        return None
+    require([oid for oid, name in rows if name == args.ref] == [head], "target-moved")
+    expected = [["ref: " + args.ref, "HEAD"], [head, "HEAD"], [head, args.ref]]
+    if release_tag_ref is not None:
+        expected.append([head, release_tag_ref])
+    require(sorted(rows) == sorted(expected), "published-extra-refs")
+    return head
 
 
 def flip_command(target):
@@ -1203,11 +1699,25 @@ def absolute(path, placeholder):
     return str(path.expanduser().resolve()) if path is not None else placeholder
 
 
+def source_root(args):
+    repo = args.repo.expanduser().resolve()
+    source = repo.parent / "source.json"
+    if repo.name == "source" and repo.parent.parent.parent == runs_root() and source.is_file():
+        if (bound_head := read_json(source).get("source_head")) is not None:
+            head = rc.git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+            require(head == bound_head, "source-revision-changed")
+    if not hasattr(args, "redactor"):
+        require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+        args.redactor = rc.Scanner([], args.private_repo, derived_terms=rc.source_identity_terms(repo))
+    return repo
+
+
 def published_release(args, repo, run, done):
     record = read_json(run / "approval.json")
     attempts = run / "attempts"
     require(not attempts.is_symlink(), "run-symlink")
     matches = [a for a in sorted(attempts.glob("export-*")) if not a.is_symlink()
+               and not (a / "receipt.json").is_symlink() and (a / "receipt.json").is_file()
                and read_json(a / "receipt.json").get("receipt_sha256") == done["receipt_sha256"]]
     require(len(matches) == 1, "published-attempt-missing")
     receipt = read_json(matches[0] / "receipt.json")
@@ -1215,14 +1725,14 @@ def published_release(args, repo, run, done):
     require(rc.sha256(rc.canonical_json(body)) == receipt["receipt_sha256"] == record["receipt_sha256"]
             and receipt["export_head"] == done["export_head"], "receipt-invalid")
     parent = record["expected_public_head"]
-    head = release_commit(matches[0] / "export", receipt, parent)[0]
+    head = (contribution_head(repo, receipt) if "upstream_base" in receipt
+            else release_commit(matches[0] / "export", receipt, parent)[0])
     require(done.get("published_head", head) == head and done.get("parent", parent) == parent, "receipt-invalid")
     return record, matches[0], receipt, head
 
 
 def confirm_public(args):
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+    repo = source_root(args)
     require(args.run, "run-required")
     run = run_directory(repo, args.run)
     require((run / "published.json").is_file(), "not-published")
@@ -1230,33 +1740,142 @@ def confirm_public(args):
         return verify_public(args, repo, run)
 
 
+def require_policy(args, repo):
+    require(args.denylist is not None, "policy-required")
+    args.denylist = args.denylist.expanduser().resolve()
+    require(not args.denylist.is_relative_to(repo), "denylist-inside-source")
+
+
 def verify_public(args, repo, run):
     marker = run / "public-verified.json"
     marker.unlink(missing_ok=True)
     require(not args.use_git_credentials, "git-credentials-selection")
-    require(args.denylist is not None, "policy-required")
-    args.denylist = args.denylist.expanduser().resolve()
-    require(not args.denylist.is_relative_to(repo), "denylist-inside-source")
+    require_policy(args, repo)
     record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
+    first_release = "first_release_repository_id" in record
+    release_tag_ref = None
+    if args.release_tag is not None:
+        require(first_release, "release-tag-selection")
+        release_tag_ref = "refs/tags/" + args.release_tag
+        try:
+            rc.git(attempt / "export", "check-ref-format", release_tag_ref)
+        except rc.AuditError:
+            raise rc.AuditError("release-tag-invalid") from None
     args.verify = True
     validate_export(attempt, args)
     args.ref = record["ref"]
     target = anonymous_url(record["target"])
+    reports = run / "public-gate"
     with anonymous_home():
-        gate = final_gate(args, run / "public-gate", target, attempt / "manifest.json", head, receipt["export_tree"])
-    result = {"outcome": gate["outcome"], "run": args.run, "published_head": head, "public_gate": gate}
+        gate = final_gate(args, reports, target, attempt / "manifest.json", head, receipt["export_tree"],
+                          contribution="upstream_base" in receipt, verification_flags=gate_verification_flags(receipt),
+                          release_tag_ref=release_tag_ref)
+        if gate["outcome"] == "PASS" and first_release:
+            require(first_release_head(args, attempt / "export", target, head=head, release_tag_ref=release_tag_ref) == head,
+                    "target-moved")
+    result = {"outcome": gate["outcome"], "run": args.redactor.safe_path(args.run), "published_head": head, "public_gate": gate}
     if gate["outcome"] != "PASS":
         return {**result, "reasons": [gate.get("error") or "public-gate-not-pass"]}
+    require(gate["report"], "reports-unwritable")
+    locator = (reports / gate["report"]).relative_to(run).as_posix()
     write_json(marker, {"published_head": head, "export_tree": receipt["export_tree"],
-                        "receipt_sha256": receipt["receipt_sha256"], "report": gate["report"]})
+                        "receipt_sha256": receipt["receipt_sha256"], "report": locator})
     return {**result, "state": "public-verified"}
 
 
-def status(args):
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+AGENT_MARKERS = ("AI_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "T3CODE_THREAD_ID")
+
+
+def make_public(args):
+    require(not any(os.environ.get(marker) for marker in AGENT_MARKERS), "agent-session")
+    require(os.isatty(0) and os.isatty(2), "owner-tty-required")
+    repo = source_root(args)
     require(args.run, "run-required")
     run = run_directory(repo, args.run)
+    require((run / "published.json").is_file(), "not-published")
+    with run_lock(run):
+        record, attempt, _, head = published_release(args, repo, run, read_json(run / "published.json"))
+        require("first_release_repository_id" in record, "first-release-approval-required")
+        ready = run / "ready-to-publish.json"
+        require(ready.is_file() and read_json(ready).get("published_head") == head, "not-ready-to-publish")
+        name = rc.GITHUB_REPOSITORY.fullmatch(record["target"])[1]
+        print("Type " + name + " to make it public: ", end="", file=sys.stderr, flush=True)
+        require(sys.stdin.readline().strip() == name, "owner-confirmation-mismatch")
+        require(owner_allows_public(record["target"]), "owner-public-push-no")
+        require_policy(args, repo)
+        args.verify = True
+        validate_export(attempt, args)
+        args.ref = record["ref"]
+        require_first_release_destination(args, record)
+        require(first_release_head(args, attempt / "export", record["target"], head=head) == head, "target-moved")
+        require_first_release_destination(args, record)
+        args.use_git_credentials = False
+        repository_id = record["first_release_repository_id"]
+        cancel = {"phase": "flip", "cancelled": False}
+
+        def on_signal(signum, frame):
+            first, cancel["cancelled"] = not cancel["cancelled"], True
+            if first and cancel["phase"] == "gate":
+                raise KeyboardInterrupt
+
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        previous = {sig: signal.signal(sig, on_signal) for sig in signals}
+        settled = False
+        result = {"outcome": "FAIL", "reasons": ["interrupted"]}
+        try:
+            GITHUB.set_visibility(repository_id, "public", args.timeout)
+            settled = True
+            cancel["phase"] = "gate"
+            if not cancel["cancelled"]:
+                result = verify_public(args, repo, run)
+            if result["outcome"] == "PASS":
+                destination = first_release_destination(record["target"], args.ref, args.timeout)
+                require(destination["id"] == repository_id and destination["visibility"] == "public", "target-moved")
+        except BaseException as error:
+            result = {"outcome": "FAIL", "reasons": [str(error) if isinstance(error, rc.AuditError)
+                                                     else "interrupted" if isinstance(error, KeyboardInterrupt)
+                                                     else "workflow-incomplete"]}
+        finally:
+            cancel["phase"] = "rollback"
+            if result["outcome"] != "PASS":
+                result = {**result, "outcome": "FAIL",
+                          **restore_private(name, repository_id, args.timeout, result.get("reasons", []), settled=settled)}
+                try:
+                    (run / "public-verified.json").unlink(missing_ok=True)
+                except OSError:
+                    result["reasons"] = [*result.get("reasons", []), "public-verified-marker-stale"]
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return result
+
+
+def restore_private(name, repository_id, timeout, reasons, *, settled):
+    with suppress(Exception):
+        GITHUB.set_visibility(repository_id, "private", timeout)
+    try:
+        private = GITHUB.is_private(repository_id, timeout)
+    except Exception:
+        private = False
+    if private and settled:
+        return {"state": "flipped-back", "flip_back": {"private": True, "repository_id": repository_id}}
+    recover = ("gh api --hostname github.com --method PATCH repositories/%d -f visibility=private, then check: "
+               "gh api --hostname github.com repositories/%d --jq .private" % (repository_id, repository_id))
+    if private:
+        print("ALERT: the request to make repository %d (%s) public did not answer; it reads private now but GitHub may "
+              "still apply it. Check again in a minute and, if it is public, run: %s" % (repository_id, name, recover),
+              file=sys.stderr)
+        return {"state": "flip-back-indeterminate", "flip_back": {"private": True, "repository_id": repository_id},
+                "reasons": [*reasons, "public-request-indeterminate"]}
+    print("ALERT: flip-back to private FAILED; repository %d (%s) may still be public. Run now: %s"
+          % (repository_id, name, recover), file=sys.stderr)
+    return {"state": "flip-back-failed", "flip_back": {"private": False}, "reasons": [*reasons, "flip-back-failed"]}
+
+
+def status(args):
+    repo = source_root(args)
+    require(args.run, "run-required")
+    run = run_directory(repo, args.run, read_only=True)
+    scanner = args.redactor
     audit =["--denylist", absolute(args.denylist, "DENYLIST"),
              *(flag for name in args.private_repo for flag in ("--private-repo", name)),
              *(["--timeout", str(args.timeout)] if args.timeout != 300 else [])]
@@ -1269,21 +1888,37 @@ def status(args):
     def target_flags(target, ref):
         return ["--verify", "--target", target, "--ref", ref, *credentials]
 
-    def state(name, next_command, **extra):
-        return {"outcome": "PASS", "run": args.run, "state": name, "next": next_command, **extra}
+    def show_command(command):
+        if any(scanner.contains_derived_identity(arg) for arg in shlex.split(command)):
+            return "use your local repository, run, policy, target, and ref for this step"
+        return command
 
+    def state(name, next_command, **extra):
+        return {"outcome": "PASS", "run": scanner.safe_path(args.run), "state": name, "next": show_command(next_command), **extra}
+
+    if run.is_relative_to(repo):
+        return {"outcome": "PASS", "run": scanner.safe_path(args.run), "state": "legacy-read-only",
+                "has_plan": (run / "plan.json").is_file(),
+                "next": "start a new run or migrate this run to external state"}
     if not run.is_dir():
         return state("new", command("preflight"))
     if (run / "published.json").is_file():
         record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
+        require(not args.first_release or "first_release_repository_id" in record, "first-release-approval-required")
         verified = run / "public-verified.json"
         if verified.is_file() and read_json(verified).get("published_head") == head:
             return state("public-verified", command("confirm-public"), published_head=head)
+        if "first_release_repository_id" in record:
+            ready = run / "ready-to-publish.json"
+            ship = command("ship", *target_flags(record["target"], record["ref"]))
+            if ready.is_file() and read_json(ready).get("published_head") == head:
+                return state("ready-to-publish", ship, published_head=head, then=show_command(command("make-public", *credentials)))
+            return state("pushed", ship, published_head=head)
         clone = "PUBLISHED_CLONE"
         gate = shlex.join(["coldrelease", clone, *audit, "--reports", str(run / "final-gate"), "--verify",
                            "--published-target", record["target"], record["ref"],
                            "--manifest", str(attempt / "manifest.json"),
-                           "--expected-export", head, receipt["export_tree"], *credentials])
+                           "--expected-export", head, receipt["export_tree"], *gate_verification_flags(receipt), *credentials])
         fetch = shlex.join(["git", "clone", "-q", "--branch", record["ref"].removeprefix("refs/heads/"), record["target"], clone])
         return state("published", fetch + " && " + gate, published_head=head)
     proposal, accepted = run / "proposed-release-check.json", run / "release-check.json"
@@ -1295,30 +1930,43 @@ def status(args):
         return state("planned", command("export", "--verify"))
     attempt = export_attempt(run)
     receipt = read_json(attempt / "receipt.json")
-    if receipt["outcome"] != "PASS" or any(r["outcome"] != "PASS" for r in read_json(attempt / "scanners.json")):
-        return state("export-not-pass", command("export", "--verify"), attempt=attempt.name)
     scanned = read_json(attempt / "scanners.json")
-    rescan = command("plan", *(f for name in sorted({*(r["name"] for r in scanned), *SECRET_SCANNERS}) for f in ("--scanner", name)),
-                     run_id="NEW_RUN")
+    rescan = command("plan", run_id="NEW_RUN")
     if args.remote:
         rescan = command("preflight", run_id="NEW_RUN") + " && " + rescan
     record_path = run / "approval.json"
+    try:
+        accepted = approval_coverage(args, attempt, scanned)
+    except rc.AuditError as error:
+        if str(error) != "coverage-required":
+            raise
+        if record_path.is_file():
+            return state("approval-stale", rescan, reasons=["coverage-required"])
+        return state("export-not-pass", command("export", "--verify"), attempt=attempt.name, reasons=["coverage-required"])
+    if receipt["outcome"] != "PASS" or not all(scanner_result_passed(r) or r["name"] in accepted for r in scanned):
+        return state("export-not-pass", command("export", "--verify"), attempt=attempt.name)
     if not record_path.is_file():
-        if not any(r["name"] in SECRET_SCANNERS for r in scanned):
-            return state("exported", rescan, reasons=["scanners-required"])
+        if args.first_release:
+            return state("staged", command("approve", "--first-release", *target_flags(args.target or "TARGET", args.ref)))
         return state("exported", command("approve", *target_flags(args.target or "TARGET", args.ref)))
     record = read_json(record_path)
+    require(not args.first_release or "first_release_repository_id" in record, "first-release-approval-required")
     if record["receipt_sha256"] != receipt["receipt_sha256"]:
         return state("approval-stale", command("preflight", run_id="NEW_RUN"))
-    if not any(r["name"] in SECRET_SCANNERS for r in record["scanners"]):
-        return state("approval-stale", rescan, reasons=["scanners-required"])
-    return state("approved", shlex.join(push_command(run, record)),
-                 then=command("publish", *target_flags(record["target"], record["ref"])))
+    body = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+    require(rc.sha256(rc.canonical_json(body)) == record["receipt_sha256"]
+            and receipt["source_head"] == record["source_head"], "receipt-invalid")
+    if {r["name"] for r in record["scanners"]} != {r["name"] for r in scanned}:
+        return state("approval-stale", rescan, reasons=["coverage-required"])
+    return state("approved", push_instructions(run, record, scanner)["next"],
+                 release_head=record["release_head"], expected_public_head=record["expected_public_head"],
+                 source_head=receipt["source_head"], export_tree=receipt["export_tree"],
+                 receipt_sha256=receipt["receipt_sha256"],
+                 then=show_command(command("publish", *target_flags(record["target"], record["ref"]))))
 
 
 def prune(args):
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+    repo = source_root(args)
     require(args.run, "run-required")
     require(args.keep is not None, "keep-required")
     run = run_directory(repo, args.run)
@@ -1336,17 +1984,26 @@ def prune(args):
         removed = [a for a in found if a.name not in protected][args.keep:]
         for attempt in removed:
             shutil.rmtree(attempt)
-    return {"outcome": "PASS", "run": args.run, "removed": sorted(a.name for a in removed), "kept": sorted(
-        a.name for a in found if a not in removed)}
+    return {"outcome": "PASS", "run": args.redactor.safe_path(args.run),
+            "removed": sorted(args.redactor.safe_path(a.name) for a in removed),
+            "kept": sorted(args.redactor.safe_path(a.name) for a in found if a not in removed)}
 
 
-def unresolved_findings(run):
+def unresolved_findings(run, candidate_paths):
     attempts = run / "attempts"
     require(not attempts.is_symlink(), "run-symlink")
     reports = [*run.glob("preflight-*.json"), *(attempts.glob("*/report.json") if attempts.is_dir() else [])]
     reports = [p for p in reports if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()]
     require(reports, "review-needs-check")
-    findings = read_json(max(reports, key=lambda p: p.stat().st_mtime_ns))["findings"]
+    latest = max(reports, key=lambda p: p.stat().st_mtime_ns)
+    findings = read_json(latest)["findings"]
+    discovery = run / SOURCE_DISCOVERY
+    if latest.parent == run and not (run / "changes.json").exists() and discovery.is_file():
+        require(not discovery.is_symlink(), "run-symlink")
+        keys = ("scope", "kind", "path", "line", "fingerprint")
+        seen = {tuple(f[k] for k in keys) for f in findings}
+        findings.extend(f for f in read_json(discovery)["findings"]
+                        if f["scope"] == "tree" and f["path"] in candidate_paths and tuple(f[k] for k in keys) not in seen)
     return sorted((f for f in findings if not f["reviewed"]), key=lambda f: (f["path"], f["line"], f["scope"], f["kind"]))
 
 
@@ -1363,9 +2020,18 @@ def replace_file(path, write):
     temp.replace(path)
 
 
+def confirm_transform(item, manifest, path, redactor):
+    if not guarded(manifest, path):
+        return True
+    answer = ask(f"Allow {item['op']} on protected file {redactor.safe_path(path)}? [y/N]: ")
+    if (answer or "").lower() not in {"y", "yes"}:
+        return False
+    item["approve_protected"] = True
+    return True
+
+
 def review(args):
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+    repo = source_root(args)
     require(args.run, "run-required")
     run = run_directory(repo, args.run)
     require(run.is_dir(), "run-missing")
@@ -1378,46 +2044,135 @@ def review(args):
         identity = ("scope", "kind", "path", "fingerprint")
         recorded = {tuple(item.get(k) for k in identity): item.get("decision", "approve") for item in triage}
         excluded = excluded_paths(triage)
-        pending = [f for f in unresolved_findings(run) if f["path"] not in excluded]
+        manifest = effective_manifest(repo, run, rc.manifest_for(repo, args.manifest), triage)
+        spec = run / "transforms.json"
+        require(not spec.is_symlink(), "run-symlink")
+        transforms = read_json(spec) if spec.exists() else []
+        require(isinstance(transforms, list) and all(isinstance(item, dict) for item in transforms), "transforms-schema")
+        mutable = not (run / "approval.json").exists()
+        paths = set()
+        committed = set()
+        previews = {}
+        if mutable:
+            head = rc.git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+            entries = rc.git(repo, "ls-tree", "-rz", head).split(b"\0")
+            committed = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in entries
+                         if entry.startswith((b"100644 ", b"100755 "))}
+            paths = set(proposed_paths(repo, manifest)) & committed
+            allowlist = run / "public-export.txt"
+            if allowlist.exists():
+                paths.intersection_update(allowlist.read_text().splitlines())
+            if args.denylist is not None:
+                terms = rc.export_terms(rc.load_terms(args.denylist.expanduser().resolve()), repo)
+        pending = [f for f in unresolved_findings(run, paths) if f["path"] not in excluded]
         print(f"{len(pending)} unresolved finding(s). Answer a approve, e exclude the file from the export, "
               "f fix it in the source, s skip.", file=sys.stderr)
+        initial_count = len(transforms)
+        dropped = {item.get("path") for item in transforms if item.get("op") == "drop"}
         added, resolved, answered = [], 0, set()
         for number, finding in enumerate(pending, 1):
             path = finding["path"]
-            label = f"{number}. {finding['scope']} {path}:{finding['line']} {finding['kind']}"
+            label = f"{number}. {finding['scope']} {args.redactor.safe_path(path)}:{finding['line']} {finding['kind']}"
+            if path in dropped:
+                print(label + " (candidate drop queued)", file=sys.stderr)
+                resolved += 1
+                continue
             if path in excluded or tuple(finding[k] for k in identity) in answered:
                 print(label + (" (excluded above)" if path in excluded else " (same decision as above)"), file=sys.stderr)
                 resolved += 1
                 continue
             earlier = recorded.get(tuple(finding[k] for k in identity))
-            print(label + (f" (recorded: {earlier}, still unresolved)" if earlier else ""), file=sys.stderr)
             source = repo / path
             is_source = (not Path(path).is_absolute() and ".." not in Path(path).parts and source.is_file()
                          and not any(p.is_symlink() for p in (source, *source.parents)) and source.resolve().is_relative_to(repo))
-            choice = ask("decision [a/e/f/s]: ")
-            while choice is not None and (REVIEW_CHOICES.get(choice.lower()) is None
-                                          or REVIEW_CHOICES[choice.lower()] in {"approve", "exclude"} and not is_source):
-                print("approve and exclude need a source file path" if choice.lower() in REVIEW_CHOICES else "answer a, e, f or s",
-                      file=sys.stderr)
-                choice = ask("decision [a/e/f/s]: ")
-            decision = REVIEW_CHOICES[choice.lower()] if choice is not None else None
+            on_path = [item for item in transforms if item.get("path") == path]
+            operations = {}
+            if path in paths and "\n" not in path and "\r" not in path:
+                operations["d"] = {"op": "drop", "path": path}
+                fingerprint = finding["fingerprint"]
+                if args.denylist is not None and finding["scope"] == "tree" and all(item.get("op") == "replace" for item in on_path):
+                    if path not in previews:
+                        original = raw = head_blobs(repo, head, [path])[path]
+                        try:
+                            for item in on_path:
+                                raw, _ = replace_finding(terms, args.private_repo, path, raw, item)
+                        except rc.AuditError:
+                            raw = None
+                        previews[path] = (original, raw)
+                    original, raw = previews[path]
+                    if raw is not None:
+                        if (raw != original and fingerprint not in finding_values(terms, args.private_repo, path, raw)
+                                and fingerprint in finding_values(terms, args.private_repo, path, original)):
+                            print(label + " (covered by a queued replacement)", file=sys.stderr)
+                            resolved += 1
+                            continue
+                        item = {"op": "replace", "path": path, "fingerprint": fingerprint, "placeholder": "[redacted]"}
+                        with suppress(rc.AuditError):
+                            updated, _ = replace_finding(terms, args.private_repo, path, raw, item)
+                            operations["r"] = item
+            print(label + (f" (recorded: {earlier}, still unresolved)" if earlier else ""), file=sys.stderr)
+            choices = {key: value for key, value in REVIEW_CHOICES.items()
+                       if (value not in {"approve", "exclude"} or is_source)
+                       and (value != "exclude" or not on_path)}
+            choices.update({key: item["op"] for key, item in operations.items()})
+            if operations:
+                print("Candidate options: " + ", ".join("d drop file" if key == "d" else "r replace value with [redacted]"
+                                                        for key in operations), file=sys.stderr)
+            prompt = "decision [" + "/".join(key for key in choices if key) + "]: "
+            choice = ask(prompt)
+            while choice is not None:
+                choice = choice.lower()
+                if choice not in choices:
+                    print("Choose one of the available decisions.", file=sys.stderr)
+                else:
+                    operation = operations.get(choice)
+                    if choice == "e":
+                        operation = {"op": "exclude"}
+                    if operation is None or confirm_transform(operation, manifest, path, args.redactor):
+                        break
+                choice = ask(prompt)
+            decision = choices[choice] if choice is not None else None
             if decision == "approve":
-                reason = ask("reason (do not repeat the value): ")
+                prompt = ("false-positive reason: " if finding["category"] == "application security"
+                          else "reason (do not repeat the value): ")
+                reason = ask(prompt)
                 while reason is not None and not (reason and reason.isprintable()):
-                    reason = ask("reason (do not repeat the value): ")
+                    reason = ask(prompt)
                 decision = decision if reason is not None else None
             if decision is None:
                 break
+            if choice in operations:
+                transforms.append(operations[choice])
+                resolved += 1
+                answered.add(tuple(finding[k] for k in identity))
+                if decision == "drop":
+                    dropped.add(path)
+                elif decision == "replace":
+                    previews[path] = (original, updated)
+                continue
             resolved += decision != "skip"
             answered.add(tuple(finding[k] for k in identity))
             if decision == "approve":
                 added.append({"decision": "approve", **{k: finding[k] for k in identity}, "reason": reason,
                               "file_sha256": rc.sha256(source.read_bytes())})
+                if finding["category"] == "application security":
+                    added[-1].update(classification="false-positive", source_sha256=finding["source_sha256"], line=finding["line"])
             elif decision == "exclude":
                 added.append({"decision": "exclude", "path": path})
                 excluded.add(path)
             elif decision == "fix":
                 added.append({"decision": "fix", **{k: finding[k] for k in identity}, "line": finding["line"]})
+        if mutable and not any(item.get("op") == "env-example" or item.get("path") == ".env.example" for item in transforms) and env_keys(repo):
+            prompt = ("Use a blank .env.example in the candidate in place of the committed example"
+                      if ".env.example" in committed else "Add a blank .env.example to the candidate")
+            answer = ask(prompt + " using root environment keys? [y/N]: ")
+            if (answer or "").lower() in {"y", "yes"}:
+                item = {"op": "env-example"}
+                if confirm_transform(item, manifest, ".env.example", args.redactor):
+                    transforms.append(item)
+        queued = len(transforms) - initial_count
+        if queued:
+            replace_file(spec, lambda temp: write_json(temp, transforms))
         if added:
             replaced = {tuple(item.get(k) for k in identity) for item in added}
             kept = [item for item in triage if tuple(item.get(k) for k in identity) not in replaced
@@ -1426,32 +2181,58 @@ def review(args):
     counts = {}
     for item in added:
         counts[item["decision"]] = counts.get(item["decision"], 0) + 1
-    return {"outcome": "PASS", "run": args.run, "decisions": counts, "pending": len(pending) - resolved}
+    remaining = len(pending) - resolved
+    return {"outcome": "FAIL" if remaining else "PASS", "run": args.redactor.safe_path(args.run), "decisions": counts, "pending": remaining,
+            **({"transforms_queued": queued, "next": "run coldrelease sanitize with the same source, run and policy, then resume release"}
+               if queued else {})}
 
 
-def export_passed(run, head):
+def export_passed(run, head, args):
     if not (run / "export.json").is_file():
         return False
     attempt = export_attempt(run)
     receipt = read_json(attempt / "receipt.json")
-    return (receipt["outcome"] == "PASS" and receipt.get("source_head") == head
-            and all(r["outcome"] == "PASS" for r in read_json(attempt / "scanners.json")))
+    if not (receipt["outcome"] == "PASS" and receipt.get("source_head") == head
+            and attempt_changes(attempt) == attempt_changes(run)
+            and matches_verification_request(args, receipt)):
+        return False
+    results = read_json(attempt / "scanners.json")
+    try:
+        accepted = approval_coverage(args, attempt, results)
+    except rc.AuditError as error:
+        if str(error) != "coverage-required":
+            raise
+        return False
+    return all(scanner_result_passed(r) or r["name"] in accepted for r in results)
 
 
 def release(args):
     require(args.run, "run-required")
     require(args.verify, "verification-not-authorized")
+    if args.create is not None:
+        require(GITHUB_NAME.fullmatch(args.create), "create-name-invalid")
+        args.target = args.target or GITHUB.url(args.create)
+        match = rc.GITHUB_REPOSITORY.fullmatch(args.target)
+        require(match and match[1].casefold() == args.create.casefold(), "create-target-mismatch")
     require(args.target is not None, "approval-target-required")
     require(args.denylist is not None, "policy-required")
     args.denylist = args.denylist.expanduser().resolve()
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+    args.repo, args.remote = resolve_source(args)
+    repo = source_root(args)
     run = run_directory(repo, args.run)
+    run_label = args.redactor.safe_path(args.run)
     rerun = ", then rerun this release command"
-    triage = shlex.join(["coldrelease", "review", str(repo), "--run", args.run]) + rerun
+    if any(args.redactor.contains_derived_identity(value) for value in (str(repo), args.run)):
+        triage = "run coldrelease review with the local repository and run ID" + rerun
+    else:
+        triage = shlex.join(["coldrelease", "review", str(repo), "--run", args.run]) + rerun
 
     def stage(name):
-        result = workflow(argparse.Namespace(**{**vars(args), "command": name}))
+        result = workflow(argparse.Namespace(**{**vars(args), "command": name}), discover=name != "plan")
+        if "source_discovery" in result:
+            discovery = result["source_discovery"]
+            print(f"release: source discovery found {discovery['finding_count']} finding(s) "
+                  f"(see {discovery['report']} in the private run directory)", file=sys.stderr)
         print("release: %s %s" % (name, result["outcome"]), file=sys.stderr)
         return result
 
@@ -1459,15 +2240,16 @@ def release(args):
         if result["outcome"] != "FAIL":
             return result
         if result.get("outstanding_findings", 1):
+            print("Use the same denylist, manifest and private repository options in review to see candidate transforms.",
+                  file=sys.stderr)
             return {**result, "next": triage}
         return {**result, "next": "fix what the scanner lines above name (scanners.json in attempt "
                 + result["attempt"] + "), commit" + rerun}
 
     head = rc.git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     planned = (run / "plan.json").is_file()
-    exporting = not (run / "approval.json").is_file() and not export_passed(run, head)
+    exporting = not (run / "approval.json").is_file() and not export_passed(run, head, args)
     if not planned or exporting:
-        require(planned or set(args.scanner) & set(SECRET_SCANNERS), "scanners-required")
         result = stage("preflight")
         recipe_only = {f["kind"] for f in result.get("findings", []) if not f["reviewed"]} <= RECIPE_FINDINGS
         if result["outcome"] != "PASS" and not (recipe_only and not planned):
@@ -1479,30 +2261,51 @@ def release(args):
             return result
     proposal, accepted = run / "proposed-release-check.json", run / "release-check.json"
     if proposal.is_file() and not accepted.exists():
-        return {"outcome": "INCOMPLETE", "run": args.run, "reasons": ["recipe-not-accepted"],
-                "next": "review " + str(proposal) + ", accept it with " + shlex.join(["mv", str(proposal), str(accepted)]) + rerun}
+        if args.redactor.contains_derived_identity(str(run)):
+            guidance = "review proposed-release-check.json and accept it as release-check.json in the private run directory"
+        else:
+            guidance = "review " + str(proposal) + ", accept it with " + shlex.join(["mv", str(proposal), str(accepted)])
+        return {"outcome": "INCOMPLETE", "run": run_label, "reasons": ["recipe-not-accepted"], "next": guidance + rerun}
     if not (run / "approval.json").is_file():
         if exporting:
             result = stage("export")
             if result["outcome"] != "PASS":
                 return stopped(result)
         result = stage("approve")
+        if args.create is not None and result.get("reasons") == ["first-release-create-private"]:
+            GITHUB.create_private(args.create, args.timeout)
+            print("release: created the private destination", file=sys.stderr)
+            result = stage("approve")
         if result["outcome"] != "PASS":
             return result
+    if args.first_release:
+        record = read_json(run / "approval.json")
+        require("first_release_repository_id" in record, "first-release-approval-required")
     if not (run / "published.json").is_file():
         if read_json(run / "approval.json")["source_head"] != head:
-            return {"outcome": "INCOMPLETE", "run": args.run, "reasons": ["source-changed"],
+            return {"outcome": "INCOMPLETE", "run": run_label, "reasons": ["source-changed"],
                     "next": "the source changed after approve; rerun this release command with a new --run"}
         result = stage("publish")
         if result["outcome"] != "PASS":
             return result
     record, attempt, receipt, published = published_release(args, repo, run, read_json(run / "published.json"))
+    if args.refresh_from is not None:
+        require("upstream_base" not in receipt, "refresh-contribution")
+        require(record["expected_public_head"] == args.refresh_from, "target-moved")
+        require(target_value(repo, args.target) == record["target"], "approval-target")
+        require(args.ref == record["ref"], "approval-ref")
     validate_export(attempt, args)
-    gate = final_gate(argparse.Namespace(**{**vars(args), "ref": record["ref"]}), run / "final-gate", record["target"],
-                      attempt / "manifest.json", published, receipt["export_tree"])
-    print("release: final-gate " + gate["outcome"], file=sys.stderr)
-    return gated({"outcome": "PASS", "run": args.run, "published_head": published}, gate, record["target"],
-                 rc.Scanner(rc.load_terms(args.denylist), args.private_repo))
+    require(matches_verification_request(args, receipt), "approved-verification-policy-mismatch")
+    if "first_release_repository_id" in record:
+        require(target_value(repo, args.target) == record["target"], "approval-target")
+        require(args.ref == record["ref"], "approval-ref")
+    gate_args = argparse.Namespace(**{**vars(args), "ref": record["ref"]})
+    result = {"outcome": "PASS", "run": run_label, "published_head": published,
+              "source_head": receipt["source_head"], "export_tree": receipt["export_tree"]}
+    scanner = rc.Scanner(rc.load_terms(args.denylist), args.private_repo, derived_terms=args.redactor.derived_terms)
+    result = finish_release(gate_args, run, record, attempt, receipt, result, scanner)
+    print("release: final-gate " + result["outcome"], file=sys.stderr)
+    return result
 
 
 def status_text(result):
@@ -1513,24 +2316,24 @@ def status_text(result):
     return "\n".join([*lines, "next: " + result["next"], *(["then: " + result["then"]] if "then" in result else [])])
 
 
-def workflow(args):
-    repo = args.repo.expanduser().resolve()
-    require(rc.git_repository(repo, "rev-parse", "--show-toplevel").decode().strip() == str(repo), "repository-root-required")
+def workflow(args, *, discover=True):
+    repo = source_root(args)
     require(rc.git(repo, "rev-parse", "--is-shallow-repository").strip() == b"false", "source-shallow")
     require(args.denylist is not None and args.timeout > 0, "policy-required")
     args.denylist = args.denylist.expanduser().resolve()
     require(not args.denylist.is_relative_to(repo), "denylist-inside-source")
+    policy_sha256 = rc.sha256(args.denylist.read_bytes())
     terms = rc.load_terms(args.denylist)
     manifest = rc.manifest_for(repo, args.manifest)
-    scanner = rc.Scanner(terms, args.private_repo)
+    derived_terms = args.redactor.derived_terms
+    scanner = rc.Scanner(terms, args.private_repo, derived_terms=derived_terms)
     run_id = args.run or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     run = run_directory(repo, run_id)
     if args.command == "plan":
-        require(not run.exists() or all(p.name.startswith(".") or p.name in {"triage.json", "public-export.txt", "release-check.json", "proposed-release-check.json", "source.json", "mirror.git", "source", "transforms.json", "changes.json", "candidate"} or p.name.startswith("preflight-") and p.suffix == ".json" for p in run.iterdir()), "run-exists")
+        require(not run.exists() or all(p.name.startswith(".") or p.name in {"triage.json", "public-export.txt", "release-check.json", "proposed-release-check.json", "source.json", "mirror.git", "source", "transforms.json", "changes.json", "candidate", SOURCE_DISCOVERY} or p.name.startswith("preflight-") and p.suffix == ".json" for p in run.iterdir()), "run-exists")
         run.mkdir(parents=True, exist_ok=True, mode=0o700)
     else:
         require(args.command == "preflight" or args.run, "run-required")
-        require(args.command != "sanitize" or not run.is_relative_to(repo), "run-state-inside-source")
         run.mkdir(parents=True, exist_ok=True, mode=0o700)
     with run_lock(run):
         if args.command in {"preflight", "sanitize"}:
@@ -1540,9 +2343,15 @@ def workflow(args):
             paths = (paths_for(repo, run, manifest) if (run / "public-export.txt").exists()
                      else [p for p in proposed_paths(repo, manifest) if p not in excluded_paths(triage)])
             if args.command == "sanitize":
+                discovery = discover_source(repo, run, args, manifest, terms)
                 record = sanitize(repo, run, manifest, terms, args.private_repo, paths)
                 return {"outcome": "PASS", "run": scanner.safe_path(run_id), "changes_sha256": rc.sha256((run / "changes.json").read_bytes()),
-                        "changes": [{"op": c["op"], "path": scanner.safe_path(c["path"])} for c in record["changes"]]}
+                        "changes": [{"op": c["op"], "path": scanner.safe_path(c["path"])} for c in record["changes"]],
+                        "source_discovery": discovery}
+            discovery = {"run": scanner.safe_path(run_id)}
+            if discover:
+                discovery["source_discovery"] = discover_source(repo, run, args, manifest, terms)
+                args.preflight_discovery = discovery
             root, paths, _ = scan_target(repo, run, paths, manifest)
             policy_path = args.manifest or rc.default_manifest(repo)
             policy_digest = rc.sha256(rc.canonical_json([
@@ -1552,7 +2361,11 @@ def workflow(args):
             result = preflight(root, manifest, terms, args.private_repo, paths,
                                use_cache=not args.no_cache, policy_digest=policy_digest)
             write_json(run / ("preflight-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + ".json"), result)
-            return {**result, "run": scanner.safe_path(run_id)}
+            result["findings"] = [{**finding, "path": scanner.redact_derived_path(finding["path"])} for finding in result["findings"]]
+            if "npm_source_reviews" in result["license"]:
+                result["license"]["npm_source_reviews"] = [
+                    {**item, "path": scanner.redact_derived_path(item["path"])} for item in result["license"]["npm_source_reviews"]]
+            return {**result, **discovery}
         if args.command == "plan":
             previous = sorted((p for p in other_runs(repo, run)
                                if all((p / name).is_file() for name in ("public-export.txt", "plan.json", "triage.json"))),
@@ -1560,6 +2373,7 @@ def workflow(args):
             triage_path = run / "triage.json"
             triage = read_json(triage_path) if triage_path.exists() else read_json(previous[-1] / "triage.json") if previous else []
             manifest = effective_manifest(repo, run, manifest, triage)
+            discovery = {"source_discovery": discover_source(repo, run, args, manifest, terms)} if discover else {}
             proposal = run / "proposed-release-check.json"
             proposed = not manifest["quickstart"] and not manifest["checks"]
             if proposed:
@@ -1581,17 +2395,20 @@ def workflow(args):
                     require_supported_flags(name, scanner_binary(name, repo), args.timeout)
             if not allowlist.exists():
                 allowlist.write_text("".join(p + "\n" for p in paths))
-            write_json(run / "plan.json", {"scanners": sorted(args.scanner)})
+            required, _ = scanner_requirements(scan_paths)
+            write_json(run / "plan.json", {"scanners": sorted(set(args.scanner) | set(required)),
+                                           "requested_scanners": sorted(args.scanner)})
             if not triage_path.exists():
                 write_json(triage_path, triage)
             baseline = (previous[-1] / "public-export.txt").read_text().splitlines() if previous else []
-            return {"outcome": "PASS", "run": scanner.safe_path(run_id), "file_count": len(paths),
+            return {"outcome": "PASS", "run": scanner.safe_path(run_id), "file_count": len(paths), "required_scanners": required, **discovery,
                     **({"recipe": "proposed-release-check.json"} if proposed else {}),
                     "allowlist_diff": {k: [scanner.safe_path(p) for p in v] for k, v in difference(paths, baseline).items()}}
         plan = read_json(run / "plan.json")
-        require(isinstance(plan, dict) and isinstance(plan.get("scanners"), list)
-                and all(isinstance(n, str) and n in SCANNERS for n in plan["scanners"])
-                and len(set(plan["scanners"])) == len(plan["scanners"]), "scanner-selection")
+        require(isinstance(plan, dict), "scanner-selection")
+        requested = plan.get("requested_scanners", plan.get("scanners"))
+        require(isinstance(requested, list) and all(isinstance(n, str) and n in SCANNERS for n in requested)
+                and len(set(requested)) == len(requested), "scanner-selection")
         if args.command in {"check", "export"}:
             require(args.verify, "verification-not-authorized")
             manifest = effective_manifest(repo, run, manifest)
@@ -1614,37 +2431,88 @@ def workflow(args):
             if changes is not None:
                 source = {key: changes[key] for key in ("source_head", "source_tree")}
                 write_json(attempt / "changes.json", changes)
+            if args.upstream_base is not None:
+                commit = rc.git(repo, "--no-replace-objects", "cat-file", "commit", source["source_head"])
+                headers = commit.split(b"\n\n", 1)[0].splitlines()
+                parents = [header[7:].decode("ascii") for header in headers if header.startswith(b"parent ")]
+                require(parents == [args.upstream_base], "upstream-base-mismatch")
+                source["upstream_base"] = args.upstream_base
             before = rc.inventory_digest(attempt / "export")
             terms = rc.export_terms(terms, repo)
             report = rc.audit(attempt / "export", terms, manifest, args.private_repo, True, attempt, args.timeout,
                               tool_exclusions=(repo, run), source=repo, allowlist=paths,
                               verify_backend=args.verify_backend, host_fallback=args.allow_host_fallback)
-            rc.preserve_historical_attribution(repo, attempt / "export", report, terms)
+            rc.preserve_historical_attribution(repo, attempt / "export", report, terms,
+                                               owner_holders=rc.load_owner_holders(args.denylist))
             audited = rc.inventory_digest(attempt / "export")
             if audited != before:
                 scanner.add("export", "quality", "candidate-mutated", ".")
             report["findings"].extend(scanner.findings)
-            report.update(rc.outcome(report))
-            if args.command == "export" and plan["scanners"]:
-                for category in report["coverage"]["categories"]:
-                    if category["category"] == "external scanners":
-                        category.update(status="run after this report",
-                                        detail=", ".join(plan["scanners"]) + " run on this export after this report; their outcomes are in scanners.json")
-                    if category["category"] == "application security" and "bandit" in plan["scanners"]:
-                        category.update(status="run after this report",
-                                        detail="bandit checks the export's Python code after this report; its findings are report-only and listed in scanners.json")
+            identity = rc.export_identity(attempt / "export")
+            report.update(identity)
+            report["allowlist_diff"] = {key: [scanner.safe_path(path) for path in delta]
+                                       for key, delta in difference(paths, approved_baseline(repo, run)).items()}
+            if changes is not None:
+                report["candidate_changes"] = [{"op": change["op"], "path": scanner.safe_path(change["path"])}
+                                               for change in changes["changes"]]
+            results = []
+            if args.command == "export":
+                required, manifests = scanner_requirements(paths)
+                selection = sorted(set(requested) | set(required))
+                appsec = {name: rc.Scanner(terms, args.private_repo, manifest["approvals"])
+                          for name in selection if name in APPSEC_SCANNERS}
+                accepted_advisories = (owner_advisory_acceptance(args.denylist, identity["export_tree"], scanner)
+                                       if "osv-scanner" in selection else frozenset())
+                results = [scan_export(attempt, name, identity, args.timeout, repo, appsec=appsec[name])
+                           if name in appsec else scan_export(attempt, name, identity, args.timeout, repo,
+                                                              accepted_advisories=accepted_advisories)
+                           for name in selection]
+                report["required_scanners"] = required
+                report["scanners"] = [
+                    {**{key: scan[key] for key in ("name", "outcome", "reason", "coverage", "database", "output_sha256", "rules_sha256") if key in scan},
+                     "scope": SCANNER_SCOPES[scan["name"]], "result_sha256": rc.sha256(rc.canonical_json(scan))}
+                    for scan in results]
+                coverage = {entry["category"]: entry for entry in report["coverage"]["categories"]}
+                missing_locks = [scanner.safe_path(path) for path, locks in manifests.items() if not locks]
+                if missing_locks:
+                    report["manifests_without_lockfiles"] = missing_locks
+                if results:
+                    coverage["external scanners"].update(status="see scanner results",
+                        detail=", ".join(f"{scan['name']}: {scan['outcome']}" for scan in results))
+                appsec_results = [result for result in results if result["name"] in appsec]
+                if not appsec_results:
+                    coverage["application security"].update(status="unconfigured", detail="Select Bandit or Opengrep")
+                else:
+                    statuses = {r["name"]: "incomplete" if r["outcome"] == "INCOMPLETE" else r["coverage"] for r in appsec_results}
+                    status = next(value for value in ("incomplete", "checked", "not supported") if value in statuses.values())
+                    coverage["application security"].update(status=status, detail=", ".join(
+                        f"{APPSEC_SCANNERS[name]}: {value}" for name, value in statuses.items()))
+                    findings = [f for name, value in statuses.items() if value != "incomplete" for f in appsec[name].findings]
+                    report["findings"].extend(findings)
+                    blockers = sum(not f["reviewed"] for f in findings)
+                    if blockers:
+                        report["counts"]["application security"] = blockers
+                    report["reviewed_count"] += len(findings) - blockers
+                    review_keys = ("scope", "kind", "path", "fingerprint")
+                    matched = {tuple(f[k] for k in review_keys) for f in findings if f["reviewed"]}
+                    report["stale_approvals"] = [a for a in report["stale_approvals"]
+                                                 if tuple(a.get(k) for k in review_keys) not in matched]
+            gaps = coverage_gaps(report.get("required_scanners", []), results)
+            accepted = (any(r["name"] in SECRET_SCANNERS and scanner_result_passed(r) for r in results)
+                        and owner_coverage_acceptance(args.denylist, identity["export_tree"], gaps, scanner))
+            if accepted:
+                report["coverage"]["residual_risk"] += f" Owner coverage acceptance {accepted}: " + ", ".join(
+                    f"{name} ({reason})" for name, reason in sorted(gaps.items())) + "."
+            report.update(rc.outcome({**report, "scanners": [s for s in report.get("scanners", [])
+                          if not (accepted and s["name"] in gaps and s["outcome"] == "INCOMPLETE")]}))
             rc.write_reports(attempt, report)
             rc.write_receipt(attempt, attempt / "export", report, receipt_args(args, attempt / "manifest.json"), inventory=audited, source=source)
+            if rc.sha256(args.denylist.read_bytes()) != policy_sha256:
+                (attempt / "receipt.json").unlink()
+                raise rc.AuditError("denylist-changed")
             write_evidence(attempt, report, manifest, source_name(repo, args.remote))
-            receipt = read_json(attempt / "receipt.json")
-            results = [scan_export(attempt, name, receipt, args.timeout, repo) for name in plan["scanners"]] if args.command == "export" else []
             write_json(attempt / "scanners.json", results)
             write_json(attempt / "allowlist.json", paths)
-            status = report["outcome"]
-            if any(r["outcome"] == "FAIL" for r in results):
-                status = "FAIL"
-            elif status == "PASS" and any(r["outcome"] != "PASS" for r in results):
-                status = "INCOMPLETE"
             if args.command == "export":
                 pointer = run / "export.json"
                 pending = attempt / "export-pointer.json"
@@ -1657,19 +2525,28 @@ def workflow(args):
             for result in results:
                 if result["outcome"] == "FAIL" and result["name"] == "osv-scanner":
                     ids = ", ".join(sorted({i for a in result["advisories"] if a["blocking"] for i in a["ids"]}))
-                    print(f"dependencies: osv-scanner found fixable critical or high advisories in @export ({ids}); upgrade the affected packages and rerun export (see scanners.json)", file=sys.stderr)
-                elif result["name"] == "bandit" and result.get("findings"):
-                    ids = ", ".join(sorted({f["test_id"] for f in result["findings"]}))
-                    print(f"appsec: bandit reported {len(result['findings'])} findings in @export ({ids}); report only, they do not block (see scanners.json)", file=sys.stderr)
+                    print(f"dependencies: osv-scanner found blocking advisories in @export ({ids}). Upgrade, replace, or remove the affected packages and rerun export (see scanners.json).", file=sys.stderr)
+                elif result["name"] == "osv-scanner" and result.get("reason") == "scanner-coverage-review-required":
+                    print("dependencies: osv-scanner coverage is uncovered. Manual dependency review required. Provide a supported dependency inventory and rerun export (see scanners.json).", file=sys.stderr)
+                elif result["name"] in APPSEC_SCANNERS and result["outcome"] != "INCOMPLETE" and result.get("findings"):
+                    id_key = "test_id" if result["name"] == "bandit" else "rule_id"
+                    ids = ", ".join(sorted({f[id_key] for f in result["findings"]}))
+                    print(f"appsec: {APPSEC_SCANNERS[result['name']]} findings in @export ({ids}); see scanners.json", file=sys.stderr)
+                    if result["outcome"] == "FAIL":
+                        print("appsec: fix the high-risk findings or use coldrelease review for exact false positives, then rerun export", file=sys.stderr)
                 elif result["outcome"] == "FAIL":
                     print(f"secrets: {result['name']} found blockers in @export; remove secrets from the tree and history and rerun the scanner (see README)", file=sys.stderr)
                 elif result["outcome"] == "INCOMPLETE":
                     print(f"scanner: {result['name']} INCOMPLETE ({result.get('detail') or result['reason']}); see scanners.json", file=sys.stderr)
-            return {"outcome": status, "run": scanner.safe_path(run_id), "attempt": attempt.name,
+            return {"outcome": report["outcome"], "reasons": report["reasons"], "run": scanner.safe_path(run_id),
+                    "attempt": attempt.name, "report": (attempt.relative_to(run) / "report.json").as_posix(),
                     "outstanding_findings": sum(not f["reviewed"] for f in report["findings"]),
                     "scanners": [{"name": r["name"], "outcome": r["outcome"]} for r in results]}
         attempt = export_attempt(run)
-        denylist = reference_denylist(args.denylist) if args.command == "approve" else None
+        denylist = reference_denylist(args.denylist, scanner) if args.command == "approve" else None
+        if args.command == "approve":
+            results = read_json(attempt / "scanners.json")
+            accepted = approval_coverage(args, attempt, results)
         receipt = validate_export(attempt, args)
         manifest = effective_manifest(repo, run, manifest)
         require(manifest == read_json(attempt / "manifest.json"), "recipe-changed")
@@ -1679,23 +2556,53 @@ def workflow(args):
             require(not (run / "approval.json").exists(), "approval-exists")
             require(args.ref.startswith("refs/heads/") and rc.git(repo, "check-ref-format", args.ref) == b"", "ref-invalid")
             target = target_value(repo, args.target)
+            refuse_source_target(repo, run, target)
             require(GUARD_REMOTE.fullmatch(target) or "github.com" not in target.lower(), "target-invalid")
             require(owner_allows_public(target), "owner-public-push-no")
             require(receipt_age_ok(receipt), "receipt-expired")
-            source = read_json(run / "source.json")["url"] if (run / "source.json").is_file() else None
-            require(not source or repository_key(target) not in {repository_key(source), repository_key(str(run / "mirror.git"))},
-                    "target-is-source")
             paths = read_json(attempt / "allowlist.json")
             _, current, changes = scan_target(repo, run, paths_for(repo, run, manifest), manifest)
             require(current == paths, "allowlist-changed")
             require(changes == (read_json(attempt / "changes.json") if attempt_changes(attempt) else None), "candidate-changed")
-            binding = scan_bindings(attempt, receipt, plan["scanners"])
-            require(any(item["name"] in SECRET_SCANNERS for item in binding), "scanners-required")
-            check_branch_protection(target, args.ref, args.timeout)
+            required, _ = scanner_requirements(paths)
+            binding = scan_bindings(results, receipt, sorted(set(requested) | set(required)), accepted)
+            contribution = "upstream_base" in receipt
+            require(not (args.first_release and contribution), "first-release-contribution")
             github = GUARD_REMOTE.fullmatch(target)
-            visibility = GITHUB.visibility(github[1].removesuffix(".git"), args.timeout) if github else None
-            expected = public_head(attempt / "export", target, args.ref, args.timeout, args.use_git_credentials)
-            head = stage_release(attempt, run, receipt, target, args.ref, expected, args.timeout, args.use_git_credentials)
+            github_name = github[1].removesuffix(".git") if github else None
+            visibility = None
+            missing_repo = False
+            destination = None
+            if args.first_release:
+                destination = first_release_destination(target, args.ref, args.timeout, allow_missing=True)
+                if destination is None:
+                    return {"outcome": "INCOMPLETE", "state": "staged", "run": scanner.safe_path(run_id),
+                            "reasons": ["first-release-create-private"],
+                            "target": scanner.safe_path(target), "ref": scanner.safe_path(args.ref),
+                            "next": "create the private GitHub destination yourself with no README, license, or .gitignore, "
+                                    "then rerun this command with the same run, target, and default branch, "
+                                    "or let release create it with --create OWNER/NAME"}
+                visibility = destination["visibility"].upper()
+                require(visibility == "PRIVATE", "first-release-target-not-private")
+            if github_name and contribution:
+                visibility = GITHUB.visibility(github_name, args.timeout, allow_missing=True)
+                missing_repo = visibility is None
+            expected = None
+            if not missing_repo:
+                check_branch_protection(target, args.ref, args.timeout, scanner)
+                if github_name and not contribution and not args.first_release:
+                    visibility = GITHUB.visibility(github_name, args.timeout)
+                if not args.first_release:
+                    expected = public_head(attempt / "export", target, args.ref, args.timeout, args.use_git_credentials)
+            if args.refresh_from is not None:
+                require(not contribution, "refresh-contribution")
+                require(args.refresh_from == expected, "target-moved")
+            head = stage_release(repo, attempt, run, receipt, target, args.ref, expected, args.timeout, args.use_git_credentials)
+            gate = staged_gate(run / "release.git", target, args.ref, head, expected, args,
+                               rc.Scanner(terms, args.private_repo, manifest["approvals"]),
+                               contribution=contribution, missing_repo=missing_repo, first_release=args.first_release)
+            if gate is not None:
+                return gate
             record = {"schema_version": 1, "receipt_sha256": receipt["receipt_sha256"],
                       "source_head": receipt["source_head"], "source_tree": receipt["source_tree"],
                       "scanners": binding, "target": target, "ref": args.ref,
@@ -1703,12 +2610,12 @@ def workflow(args):
                       "recipe": recipe_of(manifest),
                       "allowlist": paths, "allowlist_diff": difference(paths, approved_baseline(repo, run)),
                       **({"changes_sha256": attempt_changes(attempt)} if changes is not None else {}),
+                      **({"first_release_repository_id": destination["id"]} if destination is not None else {}),
                       **({"target_visibility": visibility} if visibility else {})}
-            push = push_command(run, record)
-            denylist_text = scanner.safe_path("%(path)s sha256 %(sha256)s, %(terms)d terms, %(patterns)d patterns" % denylist)
-            if not denylist_text.endswith(" patterns"):
-                denylist_text = denylist["path"].replace("\n", "[newline]").replace("\r", "[return]").replace("\t", "[tab]") + (
-                    " sha256 %(sha256)s, %(terms)d terms, %(patterns)d patterns" % denylist)
+            if destination is not None:
+                require_first_release_destination(args, record)
+            shareable_denylist = {**denylist, "path": scanner.safe_path(denylist["path"])}
+            denylist_text = "%(path)s sha256 %(sha256)s, %(terms)d terms, %(patterns)d patterns" % shareable_denylist
             summary = ("Approved %s for %s %s: export %s, release commit %s on public head %s; denylist %s; receipt valid until %s"
                        % (scanner.safe_path(run_id), scanner.safe_path(target), scanner.safe_path(args.ref), receipt["export_head"],
                           head, expected or "none (new ref)", denylist_text,
@@ -1716,17 +2623,22 @@ def workflow(args):
             result = {"outcome": "PASS", "run": scanner.safe_path(run_id), "approval": "ready",
                       "receipt_sha256": receipt["receipt_sha256"], "file_count": len(paths), "outstanding_findings": 0,
                       "target": scanner.safe_path(target), "ref": scanner.safe_path(args.ref),
-                      "expected_public_head": expected, "release_head": head, "denylist": denylist,
-                      "guard_record": GUARD_REMOTE.fullmatch(target) is not None, "push": push,
-                      "next": shlex.join(push), "then": "coldrelease publish (same flags), on any host that has the run",
-                      "scanners": [{**item, "outcome": "PASS", "export_head": receipt["export_head"]} for item in binding],
-                      "allowlist_diff": {k: [scanner.safe_path(p) for p in v] for k, v in record["allowlist_diff"].items()}}
+                      "expected_public_head": expected, "release_head": head, "denylist": shareable_denylist,
+                      "guard_record": GUARD_REMOTE.fullmatch(target) is not None,
+                      "then": "coldrelease publish (same flags), on any host that has the run",
+                      "scanners": [{**item, "outcome": "INCOMPLETE" if item["name"] in accepted else "PASS",
+                                    "export_head": receipt["export_head"]} for item in binding],
+                      "allowlist_diff": {k: [scanner.safe_path(p) for p in v] for k, v in record["allowlist_diff"].items()},
+                      **push_instructions(run, record, scanner)}
+            if destination is not None:
+                result["state"] = "approved"
             require(owner_allows_public(target), "owner-public-push-no")
             try:
                 write_json(run / "approval.json", record)
             except FileExistsError:
                 raise rc.AuditError("approval-exists") from None
             try:
+                require(rc.sha256(args.denylist.read_bytes()) == policy_sha256, "denylist-changed")
                 write_guard_record(target, head, record, attempt)
             except BaseException:
                 (run / "approval.json").unlink()
@@ -1737,9 +2649,40 @@ def workflow(args):
         record_path = run / "approval.json"
         require(record_path.is_file(), "approval-missing")
         record = read_json(record_path)
+        if args.command == "ship" and "first_release_repository_id" in record and (run / "published.json").is_file():
+            record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
+            validate_export(attempt, args)
+            require(args.target is not None and target_value(repo, args.target) == record["target"], "approval-target")
+            require(args.ref == record["ref"], "approval-ref")
+            return finish_release(args, run, record, attempt, receipt,
+                                  {"outcome": "PASS", "run": scanner.safe_path(run_id), "published_head": head}, scanner)
         expected, landed = check_approval(record, args, repo, attempt, receipt)
+        if not landed and args.create is not None and "first_release_repository_id" in record:
+            require_first_release_destination(args, record)
+            pusher = Path(tempfile.mkdtemp(prefix="push-", dir=run))
+            try:
+                rc.git(pusher, "init", "-q", "--bare", "--template=", ".")
+                (pusher / "objects" / "info").mkdir(exist_ok=True)
+                (pusher / "objects" / "info" / "alternates").write_text("../../release.git/objects\n")
+                rc.git(pusher, "push", record["target"], record["release_head"] + ":" + record["ref"],
+                       timeout=args.timeout, credentials=args.use_git_credentials)
+            finally:
+                shutil.rmtree(pusher, ignore_errors=True)
+            try:
+                pushed = first_release_destination(record["target"], record["ref"], args.timeout)
+            except Exception:
+                pushed = None
+            if not pushed or pushed["id"] != record["first_release_repository_id"] or pushed["visibility"] != "private":
+                raise rc.AuditError("first-release-exposed", "the destination could not be confirmed as the approved private "
+                                    "repository after the push; the release may be public now, so check the destination at once")
+            print("release: pushed the root commit to the private destination", file=sys.stderr)
+            expected, landed = check_approval(record, args, repo, attempt, receipt)
+            require(landed, "target-moved")
         if not landed:
-            raise rc.AuditError("release-not-pushed", "run the guarded push first: " + shlex.join(push_command(run, record)))
+            if "first_release_repository_id" in record:
+                return {"outcome": "INCOMPLETE", "state": "approved", "run": scanner.safe_path(run_id),
+                        "reasons": ["release-not-pushed"], **push_instructions(run, record, scanner)}
+            raise rc.AuditError("release-not-pushed", "run the guarded push first: " + push_instructions(run, record, scanner)["next"])
         head = record["release_head"]
         try:
             write_json(run / "published.json", {"export_head": receipt["export_head"], "receipt_sha256": receipt["receipt_sha256"],
@@ -1747,18 +2690,53 @@ def workflow(args):
         except FileExistsError:
             raise rc.AuditError("already-published") from None
         result = {"outcome": "PASS", "run": scanner.safe_path(run_id), "published_head": head}
+        if "first_release_repository_id" in record:
+            result["state"] = "pushed"
         reminder = args.listing_source and listing_reminder(record["target"], args.listing_source)
         if reminder:
             result["reminder"] = scanner.safe_path(reminder)
         if args.command == "ship":
-            gate = final_gate(args, run / "final-gate", record["target"], attempt / "manifest.json", head, receipt["export_tree"])
-            gated(result, gate, record["target"], scanner)
+            return finish_release(args, run, record, attempt, receipt, result, scanner)
         return result
 
 
-def gated(result, gate, target, scanner):
+def finish_release(args, run, record, attempt, receipt, result, scanner):
+    target, head = record["target"], result["published_head"]
+    first_release = "first_release_repository_id" in record
+    contribution = "upstream_base" in receipt
+    ready = run / "ready-to-publish.json"
+    if first_release:
+        ready.unlink(missing_ok=True)
+    gate = final_gate(args, run / "final-gate", target, attempt / "manifest.json", head, receipt["export_tree"],
+                      contribution=contribution, verification_flags=gate_verification_flags(receipt))
+    if first_release:
+        result["state"] = "pushed"
+        if gate["outcome"] == "PASS":
+            require(owner_allows_public(target), "owner-public-push-no")
+            require_first_release_destination(args, record)
+            require(first_release_head(args, attempt / "export", target, head=head) == head, "target-moved")
+            result["visibility_checkpoint"] = {"visibility": "private", "ref": scanner.safe_path(args.ref),
+                                               "head": head, "tree": receipt["export_tree"]}
+            result["state"] = "ready-to-publish"
+            write_json(ready, {"published_head": head})
+    result = gated(result, gate, target, scanner, contribution=contribution, refresh=args.refresh_from is not None)
+    if result.get("state") == "ready-to-publish":
+        result["next"] = ("from your own terminal, run coldrelease make-public on this run; "
+                          "it flips visibility, runs confirm-public and flips back on failure")
+    return result
+
+
+def gated(result, gate, target, scanner, *, contribution=False, refresh=False):
     result.update(outcome=gate["outcome"], final_gate=gate)
-    if gate["outcome"] == "PASS":
+    if contribution or refresh:
+        if gate["outcome"] == "PASS":
+            confirm = "run coldrelease confirm-public on this run"
+            result["next"] = (f"if the destination is public, {confirm}. Run coldrelease --build-info on each install"
+                              if refresh else confirm)
+        else:
+            result["reasons"] = ["final-gate-not-pass"]
+            result["next"] = "read the final gate report, fix the source and start a new run"
+    elif gate["outcome"] == "PASS":
         flip = flip_command(target)
         result["next"] = (scanner.safe_path(flip) if flip else
                           "make the target public with its host, then run coldrelease confirm-public on this run")
@@ -1787,12 +2765,21 @@ def survey(args):
     scanner = rc.Scanner(rc.load_terms(args.denylist.expanduser()), args.private_repo)
     rows = []
     for label, source in survey_targets(args.repo, args.timeout):
-        result = run_command(argparse.Namespace(**{**vars(args), "command": "preflight", "repo": source}))
+        source_args = argparse.Namespace(**{**vars(args), "command": "preflight", "repo": source})
+        result = run_command(source_args)
+        discovery = result.get("source_discovery")
+        outcome = result["outcome"]
+        if discovery and discovery["unresolved"]["exposure"]:
+            outcome = "FAIL"
+        elif discovery and discovery["unresolved"]["coverage"] and outcome == "PASS":
+            outcome = "INCOMPLETE"
         safe = scanner.safe_path(label)
+        if hasattr(source_args, "redactor"):
+            safe = source_args.redactor.redact_derived_path(safe)
         if re.search(r"://[^/@\s]*:[^/@\s]*@", label):
             safe = "[path-" + rc.fingerprint(label) + "]"
-        rows.append({"repository": safe, "outcome": result["outcome"], "findings": result.get("findings", []),
-                     "reasons": result.get("reasons", [])})
+        rows.append({"repository": safe, "outcome": outcome, "discovery": discovery, "run": result.get("run"),
+                     "findings": result.get("findings", []), "reasons": result.get("reasons", [])})
     require(rows, "survey-empty")
     outcome = "FAIL" if any(r["outcome"] == "FAIL" for r in rows) else "INCOMPLETE" if any(r["outcome"] == "INCOMPLETE" for r in rows) else "PASS"
     return {"outcome": outcome, "repositories": rows}
@@ -1801,7 +2788,7 @@ def survey(args):
 def survey_table(rows):
     def cell(text):
         return json.dumps(text, ensure_ascii=True)[1:-1].replace("|", "\\|")
-    lines = ["| Repository | Outcome | Top blockers by category | Missing documents |", "| --- | --- | --- | --- |"]
+    lines = ["| Repository | Outcome | Top blockers by category | Missing documents | Source discovery |", "| --- | --- | --- | --- | --- |"]
     for row in rows:
         counts = {}
         for finding in row["findings"]:
@@ -1809,42 +2796,66 @@ def survey_table(rows):
         blockers = [f"{category} {count}" for category, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
         missing = [f["path"] + (" limitations" if f["kind"] == "missing-limitations" else "")
                    for f in row["findings"] if f["kind"].startswith("missing-")]
+        discovery = row.get("discovery")
+        evidence = "unavailable"
+        if discovery is not None:
+            summary = [f"{group}: " + (", ".join(f"{name} {count}" for name, count in sorted(findings.items())) or "none")
+                       for group, findings in discovery["unresolved"].items()]
+            evidence = "; ".join([*summary, f"run: {row['run']}"])
         lines.append("| " + " | ".join(cell(text) for text in (
-            row["repository"], row["outcome"], ", ".join(blockers + row["reasons"]) or "none", ", ".join(missing) or "none")) + " |")
+            row["repository"], row["outcome"], ", ".join(blockers + row["reasons"]) or "none", ", ".join(missing) or "none", evidence)) + " |")
+    lines.append("\nPASS covers structural preflight and static inspection of tracked files, eligible untracked files, "
+                 "and history reachable from local refs and reflogs. Ignored untracked files and untracked generated directories "
+                 "are outside the scan. Recipe execution and dependency/export verification are deferred.")
     return "\n".join(lines)
 
 
 def run_command(args):
     try:
         require(len(args.scanner) == len(set(args.scanner)) and (not args.scanner or args.command in {"plan", "release"}), "scanner-selection")
-        require(not args.use_git_credentials or args.command in {"preflight", "survey", "approve", "publish", "ship", "status", "confirm-public", "release"},
+        require(not args.use_git_credentials or args.command in {"preflight", "survey", "approve", "publish", "ship", "status", "confirm-public", "make-public", "release"},
                 "git-credentials-selection")
-        require(args.create is None, "create-not-supported")
-        require(not args.json or args.command == "status", "json-selection")
+        require(args.create is None or (args.command == "release" and args.first_release), "create-not-supported")
+        require(not args.first_release or (args.command in {"approve", "release", "status"} and args.refresh_from is None),
+                "first-release-selection")
+        require(args.release_tag is None or args.command == "confirm-public", "release-tag-selection")
         require(args.keep is None or args.command == "prune", "keep-selection")
         require(args.command != "ship" or args.verify, "verification-not-authorized")
         require(args.verify_backend == "host" or args.command in {"check", "export", "release"}, "verify-backend-selection")
         require(not args.allow_host_fallback or args.verify_backend == "coldbox", "host-fallback-selection")
+        require(args.upstream_base is None or args.command in {"check", "export"}, "upstream-base-selection")
+        require(args.refresh_from is None or (args.command in {"release", "approve"}
+                and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args.refresh_from)), "refresh-base-selection")
         if args.command == "survey":
             require(args.run is None, "run-selection")
+            require(args.source_revision is None, "source-revision-selection")
             return survey(args)
+        if args.command == "release":
+            return release(args)
         args.repo, args.remote = resolve_source(args)
-        handler = {"status": status, "prune": prune, "confirm-public": confirm_public, "review": review, "release": release}.get(args.command, workflow)
-        return handler(args)
+        handler = {"status": status, "prune": prune, "confirm-public": confirm_public, "make-public": make_public, "review": review}.get(args.command)
+        return handler(args) if handler else workflow(args)
     except (rc.AuditError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, rc.AuditError) else "workflow-incomplete"
-        result = {"outcome": "FAIL" if reason == "target-moved" else "INCOMPLETE", "ready": False, "reasons": [reason]}
+        refused = reason in {"target-moved", "published-extra-refs", "first-release-target-not-empty", "first-release-exposed",
+                             "agent-session", "owner-tty-required", "owner-confirmation-mismatch", "owner-public-push-no"}
+        result = {"outcome": "FAIL" if refused else "INCOMPLETE",
+                  "ready": False, "reasons": [reason], **getattr(args, "preflight_discovery", {})}
+        if reason == "candidate-stale":
+            result["next"] = "run coldrelease sanitize with the same source, run and policy"
         detail = error.detail if isinstance(error, rc.AuditError) else rc.failure_cause(error)
         if detail:
-            result["detail"] = detail
+            redactor = getattr(args, "redactor", None)
+            result["detail"] = "[redacted]" if redactor and redactor.contains_derived_identity(detail) else detail
         return result
 
 
 def main(argv=None):
-    parser = rc.PrivateParser(description=__doc__)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = rc.PrivateParser(argv, description=__doc__)
     parser.add_argument("command", choices=COMMANDS, help="approve: the record it writes on disk is the approval, even if its output "
                         "is lost; status shows whether a run has one (state approved)")
-    parser.add_argument("repo", help="local checkout, or a remote to clone for preflight: OWNER/REPO, https://, ssh://, file:// or git@host:path; "
+    parser.add_argument("repo", help="local checkout, or a remote to clone for preflight or release: OWNER/REPO, https://, ssh://, file:// or git@host:path; "
                         "survey takes OWNER/* (listed with gh) or a file with one such source per line")
     parser.add_argument("--run")
     parser.add_argument("--denylist", type=Path)
@@ -1852,20 +2863,30 @@ def main(argv=None):
     parser.add_argument("--private-repo", action="append", default=[])
     parser.add_argument("--no-cache", action="store_true", help="Rerun preflight static checks without the local content cache")
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--upstream-base", metavar="SHA",
+                        help="check or export a fork contribution whose sole parent is this upstream commit SHA")
     parser.add_argument("--timeout", type=rc.positive_seconds, default=300)
     parser.add_argument("--verify-backend", choices=rc.VERIFY_BACKENDS, default="host",
-                        help="check, export and release only: run verification on this host (default) or in a disposable Coldbox VM")
+                        help="check, export and release only: select the backend for candidate verification (default: host)")
     parser.add_argument("--allow-host-fallback", action="store_true",
                         help="With --verify-backend coldbox: run on this host when Coldbox does not answer, instead of INCOMPLETE")
     parser.add_argument("--scanner", choices=SCANNERS, action="append", default=[])
     parser.add_argument("--target")
+    parser.add_argument("--first-release", action="store_true",
+                        help="release, approve or status: guide the first release to an empty private GitHub repository")
+    parser.add_argument("--release-tag", metavar="TAG",
+                        help="confirm-public only: require this lightweight tag at the approved first-release head")
+    parser.add_argument("--refresh-from", metavar="SHA",
+                        help="release or approve: require this exact existing destination commit as the refresh parent")
     parser.add_argument("--create", metavar="OWNER/NAME",
-                        help="refused: creating and flipping a new public repository would bypass the publication guard")
-    parser.add_argument("--ref", default="refs/heads/main")
+                        help="release --first-release only: create this empty private GitHub repository as the target, "
+                             "push the root commit and stop at ready-to-publish; making it public stays with the owner")
+    parser.add_argument("--source-revision", metavar="REV",
+                        help="remote source branch, tag or commit to pin for this run (default: remote HEAD on a new run)")
+    parser.add_argument("--ref", default="refs/heads/main", help="destination ref (default: refs/heads/main)")
     parser.add_argument("--use-git-credentials", action="store_true",
                         help="approve, publish, ship and release only (status repeats it): let target reads ask the credential helpers in your global git config; "
-                             "with a remote source, preflight uses them to read-only clone it")
-    parser.add_argument("--json", action="store_true", help="status only: print the state as JSON")
+                             "with a remote source, preflight and release use them to read-only clone it")
     parser.add_argument("--keep", type=non_negative_count,
                         help="prune only: keep this many newest unbound attempts; the approved, published and current export attempts always stay")
     parser.add_argument("--listing-source", type=Path, default=os.environ.get("COLDRELEASE_LISTING_SOURCE") or None,
@@ -1884,9 +2905,12 @@ def main(argv=None):
 
 def print_result(args, result):
     if args.command == "status":
-        print(json.dumps(result, sort_keys=True) if args.json else status_text(result))
+        if args.json:
+            rc.print_cli_json(result, True)
+        else:
+            print(status_text(result))
         return
-    if args.command == "survey" and "repositories" in result:
+    if args.command == "survey" and "repositories" in result and not args.json:
         print(survey_table(result["repositories"]))
         print(NOTICE)
         return
@@ -1899,7 +2923,7 @@ def print_result(args, result):
               file=sys.stderr)
     if result.get("then"):
         print("Then: " + result["then"], file=sys.stderr)
-    print(json.dumps(result, sort_keys=True))
+    rc.print_cli_json(result, args.json)
 
 
 if __name__ == "__main__":

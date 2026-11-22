@@ -73,6 +73,36 @@ class ConfirmPublicTests(unittest.TestCase):
         self.assertEqual((value["state"], value["published_head"]), ("public-verified", head), value)
         self.assertEqual(shlex.split(value["next"])[1], "confirm-public")
 
+    def test_confirm_public_skips_export_attempts_without_regular_receipts(self):
+        self.publish_and_flip()
+        attempts = self.run_dir / "attempts"
+        attempt = attempts / workflow.read_json(self.run_dir / "export.json")["attempt"]
+        (attempts / "export-partial").mkdir()
+
+        status = self.status()
+        self.assertEqual((status["outcome"], status.get("state")), ("PASS", "published"), status)
+        code, result, err = self.confirm()
+        self.assertEqual((code, result["outcome"], result.get("state")), (0, "PASS", "public-verified"), err)
+
+        receipt = attempt / "receipt.json"
+        saved_receipt = receipt.rename(attempt / "saved-receipt.json")
+        receipt.symlink_to(saved_receipt.name)
+        code, result, err = self.confirm()
+        self.assertEqual((code, result["outcome"], result.get("reasons")),
+                         (2, "INCOMPLETE", ["published-attempt-missing"]), err)
+
+    def test_release_tag_option_requires_a_first_release_run(self):
+        self.publish_and_flip()
+        rc.git(self.bare, "tag", "v0.2.0", "refs/heads/main")
+        self.assertEqual(self.confirm()[0], 0)
+        try:
+            code, result, err = self.confirm("--release-tag", "v0.2.0")
+        except SystemExit as error:
+            self.fail(f"confirm-public rejected --release-tag with exit {error.code}")
+        self.assertEqual((code, result["outcome"], result["reasons"]),
+                         (2, "INCOMPLETE", ["release-tag-selection"]), err)
+        self.assertFalse(self.marker.exists())
+
     def test_target_moved_between_the_gate_and_the_flip_fails_published_receipt_mismatch(self):
         self.publish_and_flip()
         self.assertEqual(self.confirm()[0], 0)
@@ -82,6 +112,18 @@ class ConfirmPublicTests(unittest.TestCase):
         self.assertNotIn("state", result)
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.status()["state"], "published")
+
+    def test_public_marker_report_opens_from_the_run_and_matches_the_exact_target(self):
+        receipt = self.publish_and_flip()
+        code, result, err = self.confirm()
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), err)
+        marker = workflow.read_json(self.marker)
+        self.assertTrue(marker["report"].startswith("public-gate/"), marker)
+        report = workflow.read_json(self.marker.parent / marker["report"])
+        self.assertEqual((report["outcome"], report["published_target"]["head"], report["published_target"]["tree"]),
+                         ("PASS", self.remote_head(), receipt["export_tree"]))
+        self.assertEqual(marker["published_head"], report["published_target"]["head"])
+        self.assertNotIn(str(self.run_dir), marker["report"])
 
     def test_a_private_target_readable_through_netrc_is_not_public(self):
         self.publish_and_flip()

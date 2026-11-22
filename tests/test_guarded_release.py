@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -17,15 +18,16 @@ from tests import test_release_workflow as base
 class GuardedReleaseTests(unittest.TestCase):
     def setUp(self):
         self.w = base.WorkflowTests()
-        self.w.setUp()
+        with patch.object(tempfile, "tempdir", os.path.realpath("/tmp")):
+            self.w.setUp()
         self.addCleanup(self.w.doCleanups)
         self.run = self.w.run
         self.guards = self.w.home / ".coldlocker" / "guards.json"
 
-    def approve(self, *extra, target=None):
+    def approve(self, *extra, target=None, run="first"):
         errors = io.StringIO()
         with redirect_stderr(errors):
-            result = self.w.cli("approve", *self.w.target_flags(target), *extra)
+            result = self.w.cli("approve", *self.w.target_flags(target), *extra, run=run)
         return result, errors.getvalue()
 
     def test_approve_without_identity_records_the_release_and_names_the_denylist(self):
@@ -55,8 +57,111 @@ class GuardedReleaseTests(unittest.TestCase):
             result, summary = self.approve()
         value = self.w.assert_status(result, "PASS")
         denylist = workflow.read_json(self.run / "approval.json")["denylist"]
-        self.assertEqual(value["denylist"], denylist)
-        self.assertIn("; denylist %s sha256 %s, 1 terms, 0 patterns; receipt valid until" % (denylist["path"], denylist["sha256"]), summary)
+        self.assertEqual(denylist["path"], str(self.w.testbed.denylist))
+        self.assertEqual(value["denylist"], {**denylist, "path": "[path-redacted]"})
+        self.assertNotIn(denylist["path"], summary)
+        self.assertIn("; denylist [path-redacted] sha256 %s, 1 terms, 0 patterns; receipt valid until" % denylist["sha256"], summary)
+
+    def test_approve_redacts_derived_identity_in_policy_path_but_keeps_policy_evidence(self):
+        author = "Sable-Alder"
+        self.w.testbed.git("config", "user.name", author)
+        self.w.testbed.git("commit", "-q", "--allow-empty", "-m", "Record synthetic author")
+        original = self.w.testbed.denylist
+        self.w.testbed.denylist = original.rename(original.with_name(author + ".json"))
+        self.w.repo = self.w.testbed.repo = self.w.repo.rename(self.w.root / author)
+        self.run = self.w.run = workflow.run_directory(self.w.repo, author)
+        self.w.export(run=author)
+        ref = "refs/heads/" + author
+        result, summary = self.approve("--ref", ref, run=author)
+        value = self.w.assert_status(result, "PASS")
+        record = workflow.read_json(self.run / "approval.json")
+        self.assertEqual(record["ref"], ref)
+        denylist = record["denylist"]
+        self.assertEqual(denylist, {"path": str(self.w.testbed.denylist),
+                                    "sha256": rc.sha256(self.w.testbed.denylist.read_bytes()),
+                                    "terms": 1, "patterns": 0})
+        safe_path = "[path-" + rc.fingerprint(denylist["path"]) + "]"
+        self.assertEqual(value["denylist"], {"path": safe_path, "sha256": rc.sha256(self.w.testbed.denylist.read_bytes()),
+                                            "terms": 1, "patterns": 0})
+        self.assertNotIn(author, json.dumps(value))
+        self.assertNotIn(author, summary)
+        self.assertNotIn("push", value)
+        self.assertIn("; denylist %s sha256 %s, 1 terms, 0 patterns; receipt valid until" % (safe_path, denylist["sha256"]), summary)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            status = self.w.assert_status(self.w.cli("status", "--json", run=author), "PASS")
+            unpublished = self.w.assert_status(self.w.cli("publish", *self.w.target_flags(ref=ref), run=author),
+                                                "INCOMPLETE", "release-not-pushed")
+        self.assertEqual(status["state"], "approved")
+        for surface, output in (("status JSON", json.dumps(status)), ("publish JSON", json.dumps(unpublished)),
+                                ("stderr", errors.getvalue())):
+            with self.subTest(surface=surface):
+                self.assertFalse(author.casefold() in output.casefold(), "Follow-up output leaks a derived identity")
+        for guidance in (value["next"], status["next"], unpublished["detail"]):
+            self.assertIn("--force-with-lease=PRIVATE_REF:", guidance)
+            self.assertIn(record["release_head"] + ":PRIVATE_REF", guidance)
+        self.w.push()
+        self.w.assert_status(self.w.cli("publish", *self.w.target_flags(ref=ref), run=author), "PASS")
+        errors = io.StringIO()
+        with (patch.object(workflow, "anonymous_url", return_value=str(self.w.remote)),
+              patch.object(rc, "verify", side_effect=base.verified), redirect_stderr(errors)):
+            confirmed = self.w.assert_status(self.w.cli("confirm-public", run=author), "PASS")
+        self.assertEqual(confirmed["state"], "public-verified")
+        report = self.run / "public-gate" / confirmed["public_gate"]["report"]
+        for output in (json.dumps(confirmed), errors.getvalue(), report.read_text(), report.with_suffix(".md").read_text()):
+            self.assertFalse(author.casefold() in output.casefold(), "Public-gate output leaks a derived identity")
+
+    def test_approval_protection_error_redacts_derived_target_and_ref(self):
+        author = "Sable-Alder"
+        self.w.testbed.git("config", "user.name", author)
+        self.w.testbed.git("commit", "-q", "--allow-empty", "-m", "Record synthetic author")
+        self.w.export()
+        target = "https://github.com/sable-alder/synthetic-demo"
+        ref = "refs/heads/" + author
+        with patch.object(workflow.GITHUB, "admin_required_checks", return_value=["verify", author]) as checks:
+            result, errors = self.approve("--ref", ref, target=target)
+        self.w.assert_status(result, "INCOMPLETE", "target-requires-checks")
+        checks.assert_called_once_with("sable-alder/synthetic-demo", author, 300)
+        self.assertFalse(author.casefold() in errors.casefold(), "Protection error leaks a derived identity")
+        self.assertIn("verify", errors)
+        self.assertFalse((self.run / "approval.json").exists())
+
+    def test_source_workflow_redacts_outputs_and_keeps_review_paths_usable(self):
+        author = "Juniper-Heron"
+        testbed = self.w.testbed
+        testbed.git("config", "user.name", author)
+        nested = self.w.repo / author
+        nested.mkdir()
+        package = nested / "package.json"
+        package.write_text(json.dumps({"name": "fixture-package", "license": "GPL-3.0",
+                                       "dependencies": {"example": "^1.0.0"}}))
+        testbed.commit("Add a synthetic dependency declaration")
+        run = workflow.run_directory(self.w.repo, author)
+        path = package.relative_to(self.w.repo).as_posix()
+        placeholder = "[path-" + rc.fingerprint(path) + "]"
+        outputs = []
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            preflight = self.w.assert_status(self.w.cli("preflight", run=author), "FAIL")
+            outputs.append(preflight)
+            self.assertTrue(any(f["path"] == placeholder for f in preflight["findings"]))
+            with patch.object(workflow.sys, "stdin", io.StringIO("e\n" * len(preflight["findings"]))):
+                outputs.append(self.w.assert_status(self.w.cli("review", run=author), "PASS"))
+            outputs.append(self.w.assert_status(self.w.cli("prune", "--keep", "0", run=author), "PASS"))
+            outputs.append(self.w.assert_status(self.w.cli("plan", run=author), "PASS"))
+            with patch.object(rc, "verify", side_effect=base.verified):
+                outputs.append(self.w.assert_status(self.w.cli("export", "--verify", run=author), "PASS"))
+            attempt = workflow.export_attempt(run)
+            (run / "proposed-release-check.json").write_text("{}")
+            outputs.append(self.w.assert_status(self.w.cli("release", *self.w.target_flags(), run=author),
+                                                "INCOMPLETE", "recipe-not-accepted"))
+        self.assertIn({"decision": "exclude", "path": path}, workflow.read_json(run / "triage.json"))
+        private_preflight = next(run.glob("preflight-*.json"))
+        self.assertEqual(private_preflight.stat().st_mode & 0o077, 0)
+        self.assertTrue(any(f["path"] == path for f in workflow.read_json(private_preflight)["findings"]))
+        for output in (json.dumps(outputs), errors.getvalue(), (attempt / "report.json").read_text(),
+                       (attempt / "report.md").read_text()):
+            self.assertFalse(author.casefold() in output.casefold(), "Source workflow output leaks a derived identity")
 
     def test_approve_keeps_the_denylist_summary_when_paths_are_only_escaped(self):
         self.w.export()
@@ -81,7 +186,7 @@ class GuardedReleaseTests(unittest.TestCase):
         for text in ('{"default": {"public_push": false}}', "{not json", '{"unknown": 1}'):
             with self.subTest(guards=text):
                 self.guards.write_text(text)
-                self.w.assert_status(self.approve()[0], "INCOMPLETE", "owner-public-push-no")
+                self.w.assert_status(self.approve()[0], "FAIL", "owner-public-push-no")
                 self.assertFalse((self.run / "approval.json").exists())
                 self.assertFalse((self.run / "release.git").exists())
 
@@ -103,7 +208,7 @@ class GuardedReleaseTests(unittest.TestCase):
             self.guards.write_text('{"default": {"public_push": false}}')
             return staged(*args)
         with patch.object(workflow, "stage_release", side_effect=owner_says_no):
-            self.w.assert_status(self.approve()[0], "INCOMPLETE", "owner-public-push-no")
+            self.w.assert_status(self.approve()[0], "FAIL", "owner-public-push-no")
         self.assertFalse((self.run / "approval.json").exists())
 
     def test_a_failed_run_approval_write_writes_no_guard_record(self):
@@ -155,23 +260,31 @@ class GuardedReleaseTests(unittest.TestCase):
         self.w.prepare()
         self.w.push()
         self.guards.write_text('{"default": {"public_push": false}}')
-        self.w.assert_status(self.w.cli("publish", *self.w.target_flags()), "INCOMPLETE", "owner-public-push-no")
+        self.w.assert_status(self.w.cli("publish", *self.w.target_flags()), "FAIL", "owner-public-push-no")
         self.assertFalse((self.run / "published.json").exists())
 
     def test_a_missing_or_different_reference_denylist_fails_clearly(self):
         self.w.export()
         cases = [(None, "denylist-reference-missing"), ("not a hash\n", "denylist-reference-invalid"),
                  ("a" * 64 + "\n", "denylist-not-reference")]
-        for text, reason in cases:
-            with self.subTest(reason=reason):
-                self.w.reference.unlink(missing_ok=True)
-                if text is not None:
-                    self.w.reference.write_text(text)
-                result, explained = self.approve()
-                self.w.assert_status(result, "INCOMPLETE", reason)
-                self.assertNotIn("receipt-stale", result[1]["reasons"])
-                self.assertIn(str(self.w.reference), explained)
-                self.assertFalse((self.run / "approval.json").exists())
+        sensitive_home = self.w.root / "HiddenPerson"
+        for home in (self.w.home, sensitive_home):
+            reference = home / self.w.reference.relative_to(self.w.home)
+            reference.parent.mkdir(parents=True, exist_ok=True)
+            for text, reason in cases:
+                with self.subTest(reason=reason, sensitive=home == sensitive_home), patch.dict(os.environ, HOME=str(home)):
+                    reference.unlink(missing_ok=True)
+                    if text is not None:
+                        reference.write_text(text)
+                    result, explained = self.approve()
+                    self.w.assert_status(result, "INCOMPLETE", reason)
+                    self.assertNotIn("receipt-stale", result[1]["reasons"])
+                    if home == sensitive_home:
+                        self.assertIn("[path-" + rc.fingerprint(str(reference)) + "]", explained)
+                        self.assertNotIn(str(reference), explained)
+                    else:
+                        self.assertIn(str(reference), explained)
+                    self.assertFalse((self.run / "approval.json").exists())
 
     def test_a_receipt_older_than_seven_days_is_refused(self):
         self.w.export()

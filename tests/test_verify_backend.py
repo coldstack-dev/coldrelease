@@ -11,8 +11,9 @@ import unittest
 import release_check as rc
 import release_workflow as workflow
 import test_release_check as fixtures
+import test_release_workflow as flows
 
-FAKE = Path(__file__).resolve().parent / "fixtures" / "exec_fake.py"
+FAKE = Path(__file__).resolve().parent / "fixtures" / "exec_stub.py"
 IN_FAKE_VM = ("import os, sys; sys.exit(0 if '/vms/cbx-' in os.getcwd() and 'LEAKED_BY_THE_CALLER' not in os.environ "
               "and 'PYTHONPATH' not in os.environ and os.environ['HOME'].endswith('/home') and os.environ.get('GIT_CONFIG_NOSYSTEM') == '1' "
               "and os.environ.get('GIT_CONFIG_GLOBAL') == os.devnull and os.environ.get('GIT_TERMINAL_PROMPT') == '0' else 3)")
@@ -24,6 +25,8 @@ class VerifyBackendTests(unittest.TestCase):
         self.testbed.setUp()
         self.addCleanup(self.testbed.doCleanups)
         self.repo = self.testbed.repo
+        self.root = self.testbed.root
+        self.enterContext(flows.WorkflowTests.fake_scanners(self))
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
         self.state = Path(state.name)
@@ -50,7 +53,9 @@ class VerifyBackendTests(unittest.TestCase):
 
     def test_coldbox_backend_runs_the_checks_in_a_vm_and_records_image_and_log_digest(self):
         self.require_fake_vm()
-        env = {**self.env, "LEAKED_BY_THE_CALLER": "1", "PYTHONPATH": str(self.state)}
+        self.testbed.git("remote", "add", "origin", "https://github.com/example/project.git")
+        pythonpath = os.pathsep.join(filter(None, (str(self.state), self.env.get("PYTHONPATH"))))
+        env = {**self.env, "LEAKED_BY_THE_CALLER": "1", "PYTHONPATH": pythonpath}
         code, result, err, report, receipt = self.export("box", "--verify-backend", "coldbox", env=env)
         self.assertEqual((code, result["outcome"]), (0, "PASS"), (report["reasons"], report["findings"], err))
         self.assertEqual([c["exit_code"] for c in report["verification"]["commands"]], [0, 0, 0])
@@ -61,6 +66,15 @@ class VerifyBackendTests(unittest.TestCase):
         self.assertRegex(environment["log_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(list((self.state / "vms").iterdir()), [])
         attempt = workflow.run_directory(self.repo, "box") / "attempts" / result["attempt"]
+        evidence = workflow.read_json(attempt / "verify-evidence.json")
+        self.assertIn("environment", evidence)
+        self.assertEqual(evidence["environment"]["os"], environment["image"])
+        self.assertEqual(evidence["environment"]["isolation"], "vm")
+        self.assertRegex(evidence["environment"]["guest_id"], r"^cbx-")
+        self.assertEqual(evidence["repo"]["commit"], receipt["export_head"])
+        self.assertEqual([step["duration_ms"] for step in evidence["steps"]],
+                         [row["duration_ms"] for row in report["verification"]["commands"]])
+        self.assertTrue(all(step["duration_ms"] > 0 for step in evidence["steps"]))
         validated = rc.validate_receipt(attempt / "receipt.json", attempt / "export", self.receipt_args(attempt / "manifest.json"))
         self.assertEqual(validated["outcome"], "PASS", validated)
 
@@ -86,6 +100,84 @@ class VerifyBackendTests(unittest.TestCase):
         script.write_text("#!/bin/sh\n" + body)
         script.chmod(0o755)
         return {**self.env, "COLDRELEASE_COLDBOX": str(script)}
+
+    def test_installed_coldbox_version_runs_the_vm_recipe(self):
+        self.require_fake_vm()
+        env = self.backend_script("installed-coldbox",
+                                  "case \"$1\" in\n"
+                                  "  --version) echo 'coldbox 0.2.0 (build f22401c5c812)'; exit 0;;\n"
+                                  "  version) exit 2;;\n"
+                                  "esac\n"
+                                  f'exec {shlex.join([sys.executable, str(FAKE)])} "$@"\n')
+        code, result, err, report, _ = self.export("installed", "--verify-backend", "coldbox", env=env)
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), err)
+        self.assertEqual(report["verification"]["environment"]["backend"], "coldbox")
+        self.assertEqual([step["exit_code"] for step in report["verification"]["commands"]], [0, 0, 0])
+
+    def interrupted_backend(self):
+        self.testbed.git("remote", "add", "origin", "https://github.com/example/project.git")
+        return self.backend_script("interrupt-coldbox", f"""
+if [ "$1:$2:$5" = vm:exec:sh ]; then
+    count=0
+    if [ -f "$COLD_EXEC_FAKE_STATE/shell-calls" ]; then
+        read -r count < "$COLD_EXEC_FAKE_STATE/shell-calls"
+    fi
+    count=$((count + 1))
+    echo "$count" > "$COLD_EXEC_FAKE_STATE/shell-calls"
+    [ "$count" -eq 3 ] && exit 125
+fi
+exec {shlex.join([sys.executable, str(FAKE)])} "$@"
+""")
+
+    def test_interrupted_vm_preserves_completed_step_in_report_and_evidence(self):
+        code, result, _, report, receipt = self.export("interrupted", "--verify-backend", "coldbox",
+                                                       env=self.interrupted_backend())
+        self.assertEqual((code, result["outcome"]), (2, "INCOMPLETE"), result)
+        self.assertIn("verify-backend-unavailable", report["reasons"])
+        verification = report["verification"]
+        self.assertEqual(len(verification["commands"]), 1)
+        step = verification["commands"][0]
+        self.assertIn("duration_ms", step)
+        self.assertEqual(step, {"step": 1, "role": "quickstart", "exit_code": 0,
+                                "output_fingerprint": rc.fingerprint(b"1\n"), "duration_ms": step["duration_ms"]})
+        self.assertGreater(step["duration_ms"], 0)
+        environment = verification["environment"]
+        self.assertEqual((environment["backend"], environment["interface"], environment["unavailable"]),
+                         ("coldbox", "cold.exec/v0", "coldbox-no-answer"))
+        self.assertTrue(environment["image"])
+        self.assertRegex(environment["log_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(receipt["verification_environment"], environment)
+        attempt = workflow.run_directory(self.repo, "interrupted") / "attempts" / result["attempt"]
+        validated = rc.validate_receipt(attempt / "receipt.json", attempt / "export", self.receipt_args(attempt / "manifest.json"))
+        self.assertEqual(validated, {"outcome": "INCOMPLETE", "mismatched": [], "reasons": receipt["reasons"]})
+        self.assertEqual(next(row["status"] for row in report["coverage"]["categories"] if row["category"] == "verification"),
+                         "incomplete")
+        evidence = workflow.read_json(attempt / "verify-evidence.json")
+        self.assertEqual(evidence["outcome"], "incomplete")
+        self.assertEqual(evidence["failure"]["cause"], "runner_unavailable")
+        self.assertEqual([(step["step"], step["status"]) for step in evidence["steps"]], [("quickstart 1", "pass")])
+        self.assertEqual(evidence["steps"][0]["duration_ms"], step["duration_ms"])
+        self.assertEqual(evidence["environment"]["os"], environment["image"])
+        self.assertEqual(evidence["repo"]["commit"], receipt["export_head"])
+        self.assertEqual(list((self.state / "vms").iterdir()), [])
+
+    def test_host_fallback_keeps_interrupted_vm_steps_separate(self):
+        code, result, _, report, _ = self.export("interrupted-fallback", "--verify-backend", "coldbox",
+                                                "--allow-host-fallback", env=self.interrupted_backend())
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), result)
+        verification = report["verification"]
+        self.assertEqual(verification["environment"],
+                         {"backend": "host", "requested": "coldbox", "fallback": "coldbox-no-answer"})
+        self.assertEqual([row["step"] for row in verification["commands"]], [1, 2])
+        vm = verification["coldbox_attempt"]
+        self.assertEqual(vm["status"], "blocked")
+        self.assertEqual(vm["environment"]["unavailable"], "coldbox-no-answer")
+        self.assertEqual([row["step"] for row in vm["commands"]], [1])
+        attempt = workflow.run_directory(self.repo, "interrupted-fallback") / "attempts" / result["attempt"]
+        evidence = workflow.read_json(attempt / "verify-evidence.json")
+        self.assertEqual(evidence["outcome"], "pass")
+        self.assertEqual([(step["step"], step["status"]) for step in evidence["steps"]],
+                         [("quickstart 1", "pass"), ("tests 2", "pass")])
 
     def test_busy_coldbox_falls_back_to_the_host_only_with_the_flag(self):
         env = self.backend_script("busy-coldbox", "[ \"$1\" = version ] && echo '{\"interface\": \"cold.exec/v0\"}' && exit 0\nexit 75\n")

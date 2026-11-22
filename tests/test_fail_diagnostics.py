@@ -97,10 +97,15 @@ class FailDiagnosticsTests(unittest.TestCase):
 
     def test_workflow_external_scanner_failure_has_a_safe_action(self):
         self.assertEqual(self.cli('plan', '--scanner', 'gitleaks')[0], 0)
-        with patch.object(workflow, 'scan_export', return_value={'name': 'gitleaks', 'outcome': 'FAIL'}):
+        def scan(attempt, name, receipt, timeout, repo, **kwargs):
+            return {'name': name, 'outcome': 'FAIL' if name == 'gitleaks' else 'PASS', 'coverage': 'checked'}
+
+        with patch.object(workflow, 'scan_export', side_effect=scan):
             code, summary, err = self.cli('export', '--verify')
         self.assertEqual((code, summary['outcome']), (1, 'FAIL'))
-        self.assertEqual(summary['scanners'], [{'name': 'gitleaks', 'outcome': 'FAIL'}])
+        self.assertEqual(summary['scanners'], [{'name': 'bandit', 'outcome': 'PASS'},
+                                               {'name': 'gitleaks', 'outcome': 'FAIL'},
+                                               {'name': 'trufflehog', 'outcome': 'PASS'}])
         self.assertIn('secrets: gitleaks found blockers in @export; remove secrets from the tree and history', err)
 
 

@@ -635,3 +635,156 @@ class PublishedTargetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishedHistoryReviewTests(unittest.TestCase):
+    EMAIL = 'mail = "reviewer@example.invalid"\n'
+
+    def setUp(self):
+        self.testbed = fixtures.AuditTests()
+        self.testbed.setUp()
+        self.addCleanup(self.testbed.doCleanups)
+        self.repo = self.testbed.repo
+        self.testbed.denylist.write_text(json.dumps({"terms": ["HiddenPerson"],
+                                                     "patterns": [{"kind": "owner-tool", "pattern": r"\bsecretctl\b"}]}))
+        self.remote = self.testbed.root / "published.git"
+        self.reports = self.testbed.root / "final-reports"
+        rc.git(self.repo, "clone", "--bare", str(self.repo), str(self.remote))
+
+    def release(self, files, approvals=()):
+        for name, text in files.items():
+            if text is None:
+                (self.repo / name).unlink()
+            else:
+                (self.repo / name).write_text(text)
+        (self.repo / "release-check.json").write_text(json.dumps({**self.testbed.manifest, "approvals": list(approvals)}))
+        self.testbed.git("add", "-A")
+        self.testbed.git("commit", "-q", "-m", "Clean source export")
+        self.testbed.git("push", "-q", str(self.remote), "HEAD:refs/heads/main")
+        return self.testbed.git("rev-parse", "HEAD").decode().strip()
+
+    def reviews(self, *paths, scopes=("tree", "history"), classified=False):
+        scanner = rc.Scanner(rc.load_terms(self.testbed.denylist))
+        for path in paths:
+            scanner.file((self.repo / path).read_bytes(), "history", path, "0" * 40)
+        identity = ("kind", "path", "fingerprint", *(("source_sha256", "line", "column") if classified else ()))
+        extra = {"classification": "false-positive"} if classified else {}
+        return [{"scope": scope, **{k: f[k] for k in identity if k in f}, **extra, "reason": "Synthetic fixture value."}
+                for f in scanner.findings for scope in scopes]
+
+    def gate(self, published=True):
+        argv = [str(self.repo), "--denylist", str(self.testbed.denylist), "--reports", str(self.reports), "--verify"]
+        argv += ["--published-target", str(self.remote), "refs/heads/main"] if published else []
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rc, "verify", return_value={"status": "pass", "commands": []}), redirect_stdout(out), redirect_stderr(err):
+            rc.main(argv)
+        summary = json.loads(out.getvalue() or err.getvalue())
+        self.assertIn("report", summary, summary)
+        report = json.loads((self.reports / summary["report"]).read_text())
+        findings = [f for f in report["findings"] if f["category"] in {"personal", "secrets"}]
+        return report, {(f["scope"], f["kind"], f["path"]) for f in findings if not f["reviewed"]}, findings
+
+    def assert_inherited(self, findings, path, commit):
+        rows = [f for f in findings if f["path"] == path and f["scope"] == "history"]
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertTrue(row["reviewed"], row)
+            self.assertEqual(row["review_source"], "release-check.json at published commit " + commit)
+
+    def publish_reviewed_then_change(self, extra=None, extra_approvals=()):
+        files = {"tool.py": self.EMAIL, **(extra or {})}
+        for name, text in files.items():
+            (self.repo / name).write_text(text)
+        first = self.release(files, [*self.reviews("tool.py"), *extra_approvals])
+        return first
+
+    def test_review_in_older_published_commit_survives_a_changed_line(self):
+        first = self.publish_reviewed_then_change()
+        self.release({"tool.py": "mail = None\n"})
+        report, unresolved, findings = self.gate()
+        self.assertEqual(unresolved, set())
+        self.assertEqual(report["outcome"], "PASS", report["counts"])
+        self.assert_inherited(findings, "tool.py", first)
+        self.assertEqual(report["stale_approvals"], [])
+
+    def test_old_reviews_cover_only_the_owner_pattern_rows_they_reviewed(self):
+        (self.repo / "runner.py").write_text('run("secretctl")\n')
+        old = self.reviews("runner.py")
+        first = self.publish_reviewed_then_change({"runner.py": 'run("secretctl")\n', "recipe.py": 'tool = "secretctl"\n'}, old)
+        self.release({"tool.py": None, "runner.py": None, "recipe.py": None})
+        report, unresolved, findings = self.gate()
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(unresolved, {("history", "owner-tool", "recipe.py")})
+        self.assert_inherited(findings, "tool.py", first)
+        self.assert_inherited(findings, "runner.py", first)
+
+    def test_denylist_hit_without_an_old_review_still_fails(self):
+        self.publish_reviewed_then_change({"names.txt": "HiddenPerson\n"})
+        self.release({"tool.py": None, "names.txt": None})
+        report, unresolved, _ = self.gate()
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(unresolved, {("history", "denylist", "names.txt")})
+
+    def test_old_review_never_covers_content_still_in_the_published_head(self):
+        (self.repo / "kept.py").write_text(self.EMAIL)
+        self.publish_reviewed_then_change({"kept.py": self.EMAIL}, self.reviews("kept.py"))
+        self.release({"tool.py": None})
+        report, unresolved, _ = self.gate()
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(unresolved, {("tree", "email", "kept.py"), ("history", "email", "kept.py")})
+
+    def test_old_false_positive_review_of_a_secret_is_not_carried_forward(self):
+        fixture = "api_" + "key = \"q8Zr2LmX0pW4" + "vN7tB1cY5sK9wE3h\"\n"
+        (self.repo / "keys.py").write_text(fixture)
+        self.publish_reviewed_then_change({"keys.py": fixture}, self.reviews("keys.py", classified=True))
+        self.release({"tool.py": None, "keys.py": None})
+        report, unresolved, _ = self.gate()
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(unresolved, {("history", "assigned-secret", "keys.py")})
+
+    def test_review_in_an_unpublished_local_commit_does_not_count(self):
+        self.publish_reviewed_then_change()
+        self.testbed.git("checkout", "-q", "-b", "wip")
+        (self.repo / "wip.py").write_text(self.EMAIL)
+        self.testbed.git("add", "wip.py")
+        (self.repo / "release-check.json").write_text(json.dumps({**self.testbed.manifest, "approvals": self.reviews("wip.py")}))
+        self.testbed.git("commit", "-q", "-am", "Unpublished work")
+        self.testbed.git("checkout", "-q", "main")
+        self.release({"tool.py": None})
+        report, unresolved, _ = self.gate()
+        self.assertEqual(report["outcome"], "FAIL")
+        self.assertEqual(unresolved, {("history", "email", "wip.py")})
+
+    def test_older_reviews_are_ignored_outside_the_published_target_gate(self):
+        self.publish_reviewed_then_change()
+        self.release({"tool.py": "mail = None\n"})
+        report, unresolved, _ = self.gate(published=False)
+        self.assertEqual(unresolved, {("history", "email", "tool.py")})
+
+    def test_conflicting_manifests_in_an_older_commit_give_no_reviews(self):
+        (self.repo / "tool.py").write_text(self.EMAIL)
+        (self.repo / "coldrelease.json").write_text(json.dumps({**self.testbed.manifest, "approvals": self.reviews("tool.py")}))
+        self.release({"tool.py": self.EMAIL})
+        self.release({"tool.py": "mail = None\n", "coldrelease.json": None})
+        report, unresolved, _ = self.gate()
+        self.assertEqual(unresolved, {("history", "email", "tool.py")})
+
+    def test_submodule_named_like_a_manifest_in_an_older_commit_is_ignored(self):
+        first = self.publish_reviewed_then_change()
+        self.testbed.git("update-index", "--add", "--cacheinfo", "160000," + first + ",coldrelease.json")
+        self.testbed.git("commit", "-q", "-m", "Gitlink")
+        self.testbed.git("rm", "-q", "--cached", "coldrelease.json")
+        self.release({"tool.py": "mail = None\n"})
+        report, unresolved, findings = self.gate()
+        self.assertEqual(unresolved, set())
+        self.assertIn("submodule", {f["kind"] for f in report["findings"] if not f["reviewed"]})
+        self.assert_inherited(findings, "tool.py", first)
+
+    def test_malformed_reviews_in_an_older_manifest_are_ignored(self):
+        (self.repo / "tool.py").write_text(self.EMAIL)
+        malformed = [{"scope": "history", "kind": "email", "path": []}, {"scope": "history", "kind": "email", "path": "tool.py", "line": float("nan")}]
+        first = self.release({"tool.py": self.EMAIL}, [*malformed, *self.reviews("tool.py")])
+        self.release({"tool.py": "mail = None\n"})
+        report, unresolved, findings = self.gate()
+        self.assertEqual(unresolved, set())
+        self.assert_inherited(findings, "tool.py", first)

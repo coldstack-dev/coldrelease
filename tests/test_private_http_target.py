@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -216,6 +218,55 @@ class PrivateHttpTargetTests(unittest.TestCase):
         self.assertEqual((code, public["outcome"], public["state"]), (0, "PASS", "public-verified"), err)
         self.assertEqual(workflow.read_json(self.flow.run / "public-verified.json")["published_head"], public["published_head"])
         self.assert_secret_not_kept(json.dumps(private), json.dumps(public), err)
+
+    def push_vm_export(self, *extra):
+        self.enterContext(self.flow.fake_gitleaks())
+        fake = Path(__file__).resolve().parent / "fixtures" / "exec_stub.py"
+        self.enterContext(patch.dict(os.environ, {"COLD_EXEC_FAKE_STATE": str(self.root / "backend"),
+                                                "COLDRELEASE_COLDBOX": shlex.join([sys.executable, str(fake)])}))
+        self.assertEqual(self.workflow_cli("plan", "--scanner", "gitleaks")[0], 0)
+        code, exported, err = self.workflow_cli("export", "--verify", "--verify-backend", "coldbox", *extra)
+        self.assertEqual((code, exported["outcome"]), (0, "PASS"), err)
+        self.assertEqual(self.workflow_cli("approve", *self.flags())[0], 0)
+        self.push()
+
+    def test_approved_vm_policy_reaches_ship_release_status_and_confirm_public(self):
+        self.push_vm_export()
+        for command in ("ship", "release", "confirm-public"):
+            with self.subTest(command=command):
+                if command == "confirm-public":
+                    self.server.expected_authorization = None
+                code, result, err = self.workflow_cli(command, *(self.flags() if command != "confirm-public" else []))
+                self.assertEqual((code, result["outcome"]), (0, "PASS"), err)
+                gate = "public-gate" if command == "confirm-public" else "final-gate"
+                report = workflow.read_json(self.flow.run / gate / result[gate.replace("-", "_")]["report"])
+                self.assertEqual(report["verification"].get("environment", {}).get("backend"), "coldbox")
+                self.assertEqual([step["exit_code"] for step in report["verification"]["commands"]], [0, 0])
+                if command == "ship":
+                    next_command = self.workflow_cli("status", "--json")[1]["next"]
+                    self.assertIn("--verify-backend coldbox", next_command)
+                    self.assertNotIn("--allow-host-fallback", next_command)
+
+        with patch.dict(os.environ, {"COLDRELEASE_COLDBOX": str(self.root / "missing-coldbox")}):
+            code, result, err = self.workflow_cli("confirm-public")
+        self.assertEqual((code, result["outcome"]), (2, "INCOMPLETE"), err)
+        report = workflow.read_json(self.flow.run / "public-gate" / result["public_gate"]["report"])
+        self.assertIn("verify-backend-unavailable", report["reasons"])
+        self.assertEqual(report["verification"]["commands"], [])
+        self.assertFalse((self.flow.run / "public-verified.json").exists())
+
+    def test_approved_vm_policy_allows_host_fallback_when_the_vm_becomes_unavailable(self):
+        self.push_vm_export("--allow-host-fallback")
+        with patch.dict(os.environ, {"COLDRELEASE_COLDBOX": str(self.root / "missing-coldbox")}):
+            code, result, err = self.workflow_cli("ship", *self.flags())
+            self.assertEqual((code, result["outcome"]), (0, "PASS"), err)
+            self.server.expected_authorization = None
+            code, result, err = self.workflow_cli("confirm-public")
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), err)
+        report = workflow.read_json(self.flow.run / "public-gate" / result["public_gate"]["report"])
+        self.assertEqual(report["verification"].get("environment"),
+                         {"backend": "host", "requested": "coldbox", "fallback": "coldbox-not-found"})
+        self.assertEqual([step["exit_code"] for step in report["verification"]["commands"]], [0, 0])
 
     def test_opt_in_reads_helpers_from_included_global_config(self):
         included = self.home / "included.gitconfig"

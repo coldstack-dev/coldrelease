@@ -64,7 +64,6 @@ class StatusTests(unittest.TestCase):
         self.flow.assert_status(self.flow.cli("publish", *self.flow.target_flags()), "PASS")
 
     def test_status_names_each_state_and_its_exact_next_command(self):
-        self.enterContext(self.flow.fake_gitleaks())
         repo = str(self.flow.repo)
         denylist = str(self.flow.testbed.denylist)
         new = self.assert_read_only()
@@ -111,30 +110,29 @@ class StatusTests(unittest.TestCase):
         self.assertEqual((code, report["outcome"]), (0, "PASS"), report)
         self.assertIn("--published-target", shlex.split(gate))
 
-    def test_exported_without_a_secret_scanner_points_to_a_scanned_run_that_approves(self):
-        self.flow.export(("osv-scanner",))
+    def test_export_missing_required_coverage_points_to_a_rescan(self):
+        attempt = self.flow.export()
+        scans_path = attempt / "scanners.json"
+        scans_path.write_text(json.dumps([r for r in workflow.read_json(scans_path) if r["name"] != "trufflehog"]))
         exported = self.assert_read_only("--target", str(self.flow.remote))
-        self.assertEqual((exported["state"], exported["reasons"]), ("exported", ["scanners-required"]), exported)
-        self.assertEqual(shlex.split(exported["next"])[-6:],
-                         ["--scanner", "gitleaks", "--scanner", "osv-scanner", "--scanner", "trufflehog"])
-        self.flow.assert_status(self.flow.cli("approve", *self.flow.target_flags()), "INCOMPLETE", "scanners-required")
+        self.assertEqual((exported["state"], exported["reasons"]), ("export-not-pass", ["coverage-required"]), exported)
+        self.assertEqual(shlex.split(exported["next"])[1], "export")
+        self.flow.assert_status(self.flow.cli("approve", *self.flow.target_flags()), "INCOMPLETE", "coverage-required")
         self.assertFalse((self.run_dir / "approval.json").exists())
         scanned = (patch.object(workflow, "scan_export", side_effect=self.flow.passing_scan),
                    patch.object(workflow.shutil, "which", return_value=None))
         with scanned[0], scanned[1]:
-            self.assertEqual(self.run_printed(exported["next"].replace("NEW_RUN", "second"))[1]["outcome"], "PASS")
-            with patch.object(rc, "verify", side_effect=flows.verified):
-                self.flow.assert_status(self.flow.cli("export", "--verify", run="second"), "PASS")
-        code, second = self.status("--target", str(self.flow.remote), run="second")
+            self.assertEqual(self.run_printed(exported["next"])[1]["outcome"], "PASS")
+        code, second = self.status("--target", str(self.flow.remote))
         self.assertEqual((code, second["state"], second.get("reasons")), (0, "exported", None), second)
         self.assertEqual(shlex.split(second["next"])[1], "approve")
         self.assertEqual(self.run_printed(second["next"])[1]["outcome"], "PASS")
 
-        record = workflow.run_directory(self.flow.repo, "second") / "approval.json"
+        record = self.run_dir / "approval.json"
         edited = workflow.read_json(record)
-        record.write_text(json.dumps({**edited, "scanners": [r for r in edited["scanners"] if r["name"] == "osv-scanner"]}))
-        code, stale = self.status(run="second")
-        self.assertEqual((code, stale["state"], stale["reasons"]), (0, "approval-stale", ["scanners-required"]), stale)
+        record.write_text(json.dumps({**edited, "scanners": [r for r in edited["scanners"] if r["name"] != "trufflehog"]}))
+        code, stale = self.status()
+        self.assertEqual((code, stale["state"], stale["reasons"]), (0, "approval-stale", ["coverage-required"]), stale)
         self.assertFalse(EFFECTS & set(shlex.split(stale["next"])), stale)
 
     def test_only_a_current_approval_prints_the_push(self):
@@ -167,6 +165,17 @@ class StatusTests(unittest.TestCase):
             check()
         self.assertEqual(seen, ["new", "planned", "export-not-pass", "exported", "approved", "approval-stale"])
         self.assertEqual(self.flow.remote_head(), "")
+
+    def test_approved_state_refuses_to_report_a_modified_receipt_tree(self):
+        attempt = self.flow.export()
+        self.flow.prepare()
+        path = attempt / "receipt.json"
+        receipt = json.loads(path.read_text())
+        receipt["export_tree"] = "0" * 40
+        path.write_text(json.dumps(receipt))
+        code, value = self.status()
+        self.assertEqual((code, value["outcome"], value.get("reasons")), (2, "INCOMPLETE", ["receipt-invalid"]), value)
+        self.assertNotIn("export_tree", value)
 
     def test_published_state_survives_a_later_export_of_the_same_run(self):
         published_attempt = self.flow.export()
@@ -275,17 +284,17 @@ class StatusTests(unittest.TestCase):
         receipt_path = attempt / "receipt.json"
         receipt_path.unlink()
         code, value = self.status()
-        self.assertEqual((code, value["outcome"], value.get("reasons")), (2, "INCOMPLETE", ["workflow-incomplete"]), value)
+        self.assertEqual((code, value["outcome"], value.get("reasons")), (2, "INCOMPLETE", ["published-attempt-missing"]), value)
         self.assertNotIn("next", value)
         receipt_path.write_bytes(files["receipt"])
         self.assertEqual(self.state()["state"], "published")
 
-    def test_status_needs_a_run_and_only_status_takes_json(self):
+    def test_status_needs_a_run_and_plan_can_return_json(self):
         code, value = self.status("--run", "")
         self.assertEqual((code, value["reasons"]), (2, ["run-required"]), value)
         code, value = self.flow.cli("plan", "--json")
-        self.assertEqual((code, value["reasons"]), (2, ["json-selection"]), value)
-        self.assertFalse(self.run_dir.exists())
+        self.assertEqual((code, value["outcome"], value["schema_version"]), (0, "PASS", 1), value)
+        self.assertTrue((self.run_dir / "plan.json").is_file())
 
 
 if __name__ == "__main__":
