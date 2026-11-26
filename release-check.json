@@ -3410,7 +3410,7 @@
   "quickstart": [
     {
       "file": "README.md",
-      "line": 48,
+      "line": 47,
       "argv": [
         "python",
         "-m",
@@ -3421,7 +3421,7 @@
     },
     {
       "file": "README.md",
-      "line": 49,
+      "line": 48,
       "argv": [
         "coldrelease",
         "--build-info"
@@ -3429,7 +3429,7 @@
     },
     {
       "file": "README.md",
-      "line": 50,
+      "line": 49,
       "argv": [
         "coldrelease",
         "--help"
@@ -3437,7 +3437,7 @@
     },
     {
       "file": "README.md",
-      "line": 112,
+      "line": 119,
       "argv": [
         "coldrelease",
         "--requirements"

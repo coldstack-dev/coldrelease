@@ -47,9 +47,38 @@ class VerifyBackendTests(unittest.TestCase):
 
     def require_fake_vm(self):
         manifest = {**self.testbed.manifest, "checks": [*self.testbed.manifest["checks"],
-                                                        {"role": "tests", "argv": ["python", "-c", IN_FAKE_VM]}]}
+                                                        {"role": "syntax", "argv": ["python", "-c", IN_FAKE_VM]}]}
         (self.repo / "release-check.json").write_text(json.dumps(manifest))
         self.testbed.commit("Require the fake VM")
+
+    def test_test_step_requires_a_runner_reported_count(self):
+        self.testbed.git("remote", "add", "origin", "https://github.com/example/project.git")
+        cases = [
+            ("empty", ["python", "-c", "import unittest; unittest.main(module=None, exit=False)",
+                       "discover", "-s", "tests", "-p", "empty_*.py"],
+             "FAIL", 1, 0, "fail", "fail", "0 tests"),
+            ("silent", ["python", "-c", "pass"], "INCOMPLETE", 2, None, "incomplete", "skip", "count unavailable"),
+            ("one", self.testbed.manifest["checks"][0]["argv"], "PASS", 0, 1, "pass", "pass", None),
+        ]
+        for label, argv, outcome, exit_code, count, status, evidence_status, reason in cases:
+            manifest = {**self.testbed.manifest, "checks": [{"role": "tests", "argv": argv}]}
+            (self.repo / "release-check.json").write_text(json.dumps(manifest))
+            self.testbed.commit(f"Set up {label} runner")
+            for backend in ("host", "coldbox"):
+                run = f"{label}-{backend}"
+                code, result, err, report, receipt = self.export(run, "--verify-backend", backend)
+                self.assertEqual((code, result["outcome"]), (exit_code, outcome), f"{run}: {err}")
+                self.assertEqual(receipt["outcome"], outcome, run)
+                row = report["verification"]["commands"][-1]
+                self.assertEqual((row["role"], row["exit_code"]), ("tests", 0), run)
+                self.assertEqual(row["test_count"], count, run)
+                attempt = workflow.run_directory(self.repo, run) / "attempts" / result["attempt"]
+                evidence = workflow.read_json(attempt / "verify-evidence.json")
+                self.assertEqual(evidence["outcome"], status, run)
+                self.assertEqual(evidence["steps"][-1]["status"], evidence_status, run)
+                if reason:
+                    self.assertEqual((row["status"], row["reason"]), (status, reason), run)
+                    self.assertEqual(evidence["failure"]["detail"], reason, run)
 
     def test_coldbox_backend_runs_the_checks_in_a_vm_and_records_image_and_log_digest(self):
         self.require_fake_vm()
@@ -77,6 +106,13 @@ class VerifyBackendTests(unittest.TestCase):
         self.assertTrue(all(step["duration_ms"] > 0 for step in evidence["steps"]))
         validated = rc.validate_receipt(attempt / "receipt.json", attempt / "export", self.receipt_args(attempt / "manifest.json"))
         self.assertEqual(validated["outcome"], "PASS", validated)
+
+    def test_coldbox_transfer_closes_its_archive(self):
+        self.require_fake_vm()
+        env = {**self.env, "PYTHONWARNINGS": "always::ResourceWarning"}
+        code, result, err, report, _ = self.export("closed", "--verify-backend", "coldbox", env=env)
+        self.assertEqual((code, result["outcome"]), (0, "PASS"), (report["reasons"], err))
+        self.assertNotIn("ResourceWarning", err)
 
     def test_host_backend_is_unchanged_and_fails_the_vm_only_check(self):
         self.require_fake_vm()

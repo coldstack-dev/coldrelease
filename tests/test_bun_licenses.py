@@ -150,6 +150,20 @@ class BunLicenseTests(unittest.TestCase):
         self.write()
         self.assertEqual(self.inventory()[0]['license_state'], 'strong')
 
+    def test_typescript_retained_apache_license_requires_unmodified_text(self):
+        text = (Path(__file__).with_name('fixtures') / 'licenses' /
+                'TypeScript-7.0.2-LICENSE.txt').read_bytes().decode('utf-8')
+        key = 'npm:example@1.2.3'
+        for case, document, state in (
+            ('unmodified', text, 'accepted'),
+            ('edited grant', text.replace('royalty-free', 'royalty-bearing', 1), 'proprietary'),
+            ('added notice', text + '\r\nProprietary. No redistribution.\r\n', 'proprietary'),
+        ):
+            with self.subTest(case=case):
+                self.document('example', '1.2.3', document)
+                self.manifest['dependency_licenses'][key]['spdx'] = 'Apache-2.0'
+                self.assertEqual(self.inventory()[0]['license_state'], state)
+
     def test_busboy_streamsearch_copyright_header_preserves_full_grant_check(self):
         text = (self.repo / 'LICENSE').read_text()
         lines = text.splitlines()

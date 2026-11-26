@@ -289,7 +289,7 @@ class NodeEcosystemTests(unittest.TestCase):
         extra.write_text("#!/bin/sh\nexit 0\n")
         extra.chmod(0o700)
         manifest = {**self.manifest, "verify_tools": ["node"],
-                    "checks": [{"role": "tests", "argv": ["node", "--version"]}]}
+                    "checks": [{"role": "syntax", "argv": ["node", "--version"]}]}
         scanner = rc.Scanner(self.testbed.terms)
         with patch.dict(os.environ, {"PATH": "tools" + os.pathsep * 2 + str(tools) + os.pathsep + os.environ["PATH"],
                                      "CALLER_SECRET": "testbed", "HOME": str(self.root)}), patch.object(rc.shutil, "which", side_effect=AssertionError("manual resolution required")):

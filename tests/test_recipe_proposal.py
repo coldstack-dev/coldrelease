@@ -64,8 +64,8 @@ class RecipeProposalTests(unittest.TestCase):
             "package-lock.json": json.dumps({"name": "testbed-app", "version": "0.1.0", "lockfileVersion": 3,
                                             "packages": {"": {"name": "testbed-app", "version": "0.1.0", "license": "MIT"}}}),
             "package.json": json.dumps({"name": "testbed-app", "version": "0.1.0", "license": "MIT",
-                                        "scripts": {"test": "node tests/run.js"}}),
-            "tests/run.js": "require('assert').strictEqual(2 + 2, 4)\n"})
+                                        "scripts": {"test": "node --test --test-reporter=spec tests/run.js"}}),
+            "tests/run.js": "require('node:test')('adds', () => require('assert').strictEqual(2 + 2, 4))\n"})
         manifest = self.root / "proposed-checks.json"
         workflow.write_json(manifest, workflow.propose_recipe(self.repo))
         _, preflight = self.cli("preflight", "--manifest", str(manifest))

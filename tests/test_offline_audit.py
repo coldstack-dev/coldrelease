@@ -89,6 +89,29 @@ class OfflineAuditTests(unittest.TestCase):
                 self.assertEqual(report["error"], "invalid-arguments")
         self.assertFalse((self.repo / "SECURITY.md").exists())
 
+    def test_scaffold_reports_versioned_json(self):
+        for repo, code, outcome, error in (
+            (self.repo, 0, "PASS", None),
+            (self.repo, 1, "FAIL", "file-exists"),
+            (self.repo / "missing", 2, "INCOMPLETE", "scaffold-unavailable"),
+        ):
+            with self.subTest(outcome=outcome):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(CLI), "scaffold", "SECURITY.md", str(repo), "--json"],
+                    cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                self.assertEqual(result.stderr, "")
+                expected = {"schema_version": 1, "outcome": outcome, "file": "SECURITY.md"}
+                if error is not None:
+                    expected["error"] = error
+                try:
+                    report = json.loads(result.stdout)
+                except json.JSONDecodeError as error:
+                    self.fail(f"Expected JSON on stdout: {error}")
+                self.assertEqual(report, expected)
+
     def test_ignored_license_does_not_count(self):
         (self.repo / ".gitignore").write_text(".env\nLICENSE\n")
         self.add_license()

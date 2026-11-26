@@ -33,6 +33,7 @@ import tempfile
 from time import monotonic_ns
 import tomllib
 import unicodedata
+import uuid
 import zipfile
 import zlib
 from urllib.parse import urlsplit
@@ -67,7 +68,7 @@ INCOMPLETE_KINDS = {
     "venv-creation-failed", "quickstart-not-declared", "test-command-not-declared",
     "configured-check-not-declared", "dependency-metadata-failed",
     "dependency-ecosystem-manual-review", "dynamic-license-or-dependencies",
-    "manual-review", "verify-backend-unavailable",
+    "manual-review", "verify-backend-unavailable", "test-count-unavailable",
 }
 PATTERNS = {
     "email": r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}(?![\w.-])",
@@ -89,6 +90,59 @@ SECRET_PATTERNS = {
 }
 
 DEPLOYMENT_SECRET_KEY = r"(?i)passw(?:or)?d|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential"
+AGENT_CONFIG_PATH = r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.(?:codex|cursor)/"
+AGENT_SECRET_KEY = r"(?i)(?:passw(?:or)?d|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)$"
+AGENT_VALUE = r"\\?[\"']?([^\s\"'\\(),;*]+)"
+AGENT_SECRETS = (
+    r"(?<![\w$-])([\"']?)([A-Za-z_][\w.-]*)[\"']?\s*([:=])\s*" + AGENT_VALUE,
+    r"(?i)authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+" + AGENT_VALUE,
+    r"(?:^|[\s(\"'])(?:-u|--user)[\s=]+[\"']?[^\s:\"'\\]+:" + AGENT_VALUE,
+    r"\b(?:mysql|mysqldump|mariadb)\b[^)\"]*?\s-p([^\s\"'\\(),;]+)",
+    r"://[^\s/:@\"'\\]+:([^\s/@\"'\\]+)@",
+)
+
+
+def agent_config_secrets(text: str):
+    fence = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if fence is None:
+            opening = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
+            if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
+                fence = opening.group(1)
+        elif re.fullmatch(" {0,3}" + re.escape(fence[0]) + "{%d,}[ \t]*" % len(fence), line):
+            fence = None
+        for index, pattern in enumerate(AGENT_SECRETS):
+            for match in re.finditer(pattern, line):
+                value = match.group(match.lastindex).rstrip(":")
+                prose = (index == 0 and fence is None and match.group(3) == ":" and not match.group(1) and re.fullmatch(r"[a-z]+", match.group(2))
+                         and line[match.start(4) - 1] not in "\"'" and re.fullmatch(r"[A-Za-z][a-z]+", value)
+                         and re.match(r"\s+[A-Za-z]", line[match.end():]))
+                if index == 0 and (not re.search(AGENT_SECRET_KEY, match.group(2)) or prose):
+                    continue
+                if (len(value) >= 6 and not re.search(r"[<>]|^[/~.]|^\d+$|^\$\{[A-Za-z_]\w*:?[-=]\}$", value)
+                        and literal_value(value)):
+                    yield number, value
+
+
+def agent_config_leaves(data, key=""):
+    if isinstance(data, dict):
+        for name, item in data.items():
+            yield from agent_config_leaves(item, str(name))
+    elif isinstance(data, list):
+        for item in data:
+            yield from agent_config_leaves(item, key)
+    elif isinstance(data, str):
+        yield f'"{key}": {data}'
+
+
+def agent_config_findings(text: str, name: str):
+    yield from agent_config_secrets(text)
+    try:
+        data = tomllib.loads(text) if name.endswith(".toml") else json.loads(text) if name.endswith(".json") else None
+    except (ValueError, RecursionError):
+        return
+    for _, value in agent_config_secrets("\n".join(agent_config_leaves(data))):
+        yield text.count("\n", 0, text.find(value)) + 1 if value in text else 0, value
 
 
 def literal_value(value: str, yaml: bool = True) -> bool:
@@ -291,11 +345,221 @@ def fingerprint(value: str | bytes) -> str:
     return hashlib.sha256(value).hexdigest()[:16]
 
 
+SLASH_BASE64 = r"(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+]*/)[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9+/=])"
+ENTROPY_CANDIDATE = re.compile(r"(?<![\w+/=-])[A-Za-z0-9_+=-]{32,}(?![\w+/=-])|" + SLASH_BASE64)
+
+
 def opaque_secret(value: str) -> bool:
     if re.fullmatch(r"[a-fA-F0-9]{32,128}", value) or value.startswith("sha256:"):
         return False
     entropy = -sum((n / len(value)) * math.log2(n / len(value)) for n in Counter(value).values()) if value else 0
     return entropy >= 4.3 and bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value) and re.search(r"\d", value))
+
+
+def embedded_token(value: str) -> bool:
+    return any(re.search(pattern.replace(r"\b", ""), value)
+               for kind, pattern in SECRET_PATTERNS.items()
+               if kind in {"github-token", "aws-key", "api-key", "jwt"})
+
+
+def markdown_note_reference(match: re.Match, document: Path) -> bool | None:
+    line, value = match.string, match.group()
+    start, end = match.span()
+    numbered = re.fullmatch(r"([A-Z][0-9]+)-([a-z]+(?:-[a-z]+)+)", value)
+    if numbered:
+        if line[:start].endswith("[" + numbered[1] + "]("):
+            return line.startswith(".md) | " + numbered[2] + " |", end)
+        return line[start - 1:start] == "[" and matching_note_target(line[end:], value)
+    if (line.startswith("id: ") and start == 4 and end == len(line)
+            and re.search(r"[0-9]{8}T[0-9]{4,6}Z-", value)):
+        stem = document.stem
+        stamp, _, suffix = stem.partition("-")
+        if not value.endswith(stem) or not re.fullmatch(r"(?:[a-z]+-)*", value[:-len(stem)]):
+            return False
+        try:
+            identifier = uuid.UUID(suffix)
+        except ValueError:
+            return False
+        if identifier.version != 4 or suffix not in (identifier.hex, str(identifier)):
+            return False
+    else:
+        slug = re.fullmatch(r"(?:[a-z]+-)+([0-9]{8}T(?:[0-9]{4}|[0-9]{6})Z)", value)
+        if not slug:
+            return None
+        stamp = slug[1]
+        if start and line[start - 1] == "[":
+            if not matching_note_target(line[end:], value):
+                return False
+        elif not (line[:start] in ("# ", 'title: "') and value.lower() == document.parent.name.lower()
+                  and (end == len(line) or line[end] in ' "')):
+            return False
+    if not re.fullmatch(r"[0-9]{8}T(?:[0-9]{4}|[0-9]{6})Z", stamp):
+        return False
+    try:
+        datetime.strptime(stamp, "%Y%m%dT%H%M%SZ" if len(stamp) == 16 else "%Y%m%dT%H%MZ")
+    except ValueError:
+        return False
+    return True
+
+
+def matching_note_target(tail: str, label: str) -> bool:
+    target = re.match(r"\]\(/?(?:[\w.-]+/)*([\w.-]+)\)", tail)
+    return bool(target and target[1] == label + ".md")
+
+
+BASE58_ALPHABET = "123456789" + "ABCDEFGHJKLMNPQRSTUVWXYZ" + "abcdefghijkmnopqrstuvwxyz"
+ADDRESS_CUE = re.compile(r"(?<![\w-])(?:solana|address|addy|ca|contract|mint|wallet)[ \t]*:[ \t]*$", re.I)
+
+
+def structured_entropy_match(match: re.Match, path: str) -> bool:
+    value, line = match.group(), match.string
+    start, end = match.span()
+    if 32 <= len(value) <= 44 and ADDRESS_CUE.search(line, 0, start):
+        number = 0
+        for char in value:
+            digit = BASE58_ALPHABET.find(char)
+            if digit < 0:
+                break
+            number = number * 58 + digit
+        else:
+            leading_zeroes = len(value) - len(value.lstrip("1"))
+            if leading_zeroes + (number.bit_length() + 7) // 8 == 32:
+                return True
+    document = Path(path)
+    trace = re.fullmatch(r"((?:[A-Z][a-z]+)+)-(?:[A-Z][a-z]+)+-([0-9]{8})-([0-9]{6})-[0-9]{3}", value)
+    if trace:
+        parent = line[:start].rstrip("\\")
+        if (len(parent) < start and parent.endswith("\\" + trace[1])
+                and re.match(r"""\.etl(?:$|[\s"'`|])""", line[end:])):
+            try:
+                datetime.strptime(trace[2] + trace[3], "%Y%m%d%H%M%S")
+            except ValueError:
+                return False
+            return True
+        return False
+
+    if re.fullmatch(r"Environment=[A-Z]+(?:_[A-Z]+)+=[01]", value):
+        if document.suffix in {".conf", ".service"}:
+            return not line[:start].strip() and (end == len(line) or line[end].isspace())
+        return (document.suffix.lower() == ".md" and start > 0
+                and line[start - 1] == "`" and line[end:end + 1] == "`")
+
+    if re.fullmatch(r"RRS_[A-Za-z0-9_-]{31}", value):
+        if not (re.search(r'"node_id"\s*:\s*"$', line[:start]) and line[end:end + 1] == '"'):
+            return False
+        payload = base64.urlsafe_b64decode(value[4:] + "=")
+        # This MessagePack tuple is [0, "Repository", uint32 repository ID, uint32 ruleset ID].
+        return (re.fullmatch(rb"\x94\x00\xaaRepository\xce.{4}\xce.{4}", payload, re.DOTALL) is not None
+                and base64.urlsafe_b64encode(payload).decode().rstrip("=") == value[4:])
+
+    if document.suffix.lower() == ".md":
+        reference = markdown_note_reference(match, document)
+        if reference is not None:
+            return reference
+    return word_built_slug(value)
+
+
+def word_built_slug(value: str) -> bool:
+    if re.fullmatch(r"[a-z]+", value):
+        return True
+    if any(re.search(pattern.replace(r"\b", ""), value) for pattern in SECRET_PATTERNS.values()):
+        return False
+    # Base64 punctuation can split one opaque token into several low-entropy parts.
+    word_pattern = r"(?:[a-z]{4,16}|[A-Z]{4,16}|[A-Z][a-z]{3,15})"
+    anchors = rf"(?<![A-Za-z0-9]){word_pattern}(?![A-Za-z0-9])|[0-9]{{17,}}"
+    if any(opaque_secret(span.strip("-_=+.:")) for span in re.split(anchors, value)):
+        return False
+    for part in re.split(r"--?|[_=+.:]", value):
+        if not re.fullmatch(r"[A-Za-z0-9]+", part):
+            return False
+        if opaque_secret(part) and not re.fullmatch(r"[A-Za-z]+[0-9]{17,}", part):
+            return False
+        if not (part.isupper() or part.islower() or part.isdigit()):
+            head, *suffixes = re.split(r"[0-9]+", part)
+            if not head or not re.fullmatch(r"(?:[A-Z]?[a-z]+)?(?:[A-Z]+[a-z]{2,})*[A-Z]*", head):
+                return False
+            if any(suffix and not suffix.islower() and not (
+                    re.fullmatch(word_pattern, head) and re.fullmatch(r"(?:[A-Z][a-z]*)*[A-Z][a-z]{3,15}", suffix))
+                   for suffix in suffixes):
+                return False
+        words = re.split(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|"
+                         r"(?<=[0-9])(?=[A-Za-z])|(?<=[A-Za-z])(?=[0-9])", part)
+        if any(len(word) > 16 and not word.isdigit() for word in words):
+            return False
+    return True
+
+
+def canonical_base64(value: str) -> bytes | None:
+    try:
+        padded = value + "=" * (-len(value) % 4) if "=" not in value else value
+        data = base64.b64decode(padded, validate=True)
+    except ValueError:
+        return None
+    return data if base64.b64encode(data).decode() == padded else None
+
+
+def zlib_text(data: bytes, remaining: int) -> bytes | None:
+    if remaining <= 0 or len(data) > MAX_METADATA_BYTES:
+        return None
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(data, remaining + 1)
+        if not decoder.eof or decoder.unused_data or len(raw) > remaining:
+            return None
+        text = raw.decode("utf-8")
+    except (zlib.error, UnicodeDecodeError):
+        return None
+    return raw if all(c.isprintable() or c in "\n\r\t" for c in text) else None
+
+
+def opaque_base64(match: re.Match) -> bool:
+    value = match.group()
+    parts = value.split("/")
+    words = [not part or word_built_slug(part) for part in parts]
+    if all(words):
+        return False
+    if words.count(False) == 1 and any(words[1:-1]) and "+" not in value and "=" not in value:
+        previous_slash = match.string.rfind("/", 0, match.start())
+        if previous_slash >= 0 and re.fullmatch(r"[\w+.=-]*[._-]", match.string[previous_slash + 1:match.start()]):
+            return False
+    starts = (0, len(parts[0]) + 1) if parts[0] and words[0] else (0,)
+    ends = (len(value), len(value) - len(parts[-1]) - 1) if parts[-1] and words[-1] else (len(value),)
+    for start in starts:
+        for end in ends:
+            if end - start >= 32:
+                candidate = value[start:end]
+                if opaque_secret(candidate) and canonical_base64(candidate) is not None:
+                    return True
+    return False
+
+
+def repository_run_spans(text: str) -> set[tuple[int, int]]:
+    records = re.finditer(
+        r'\{\s*"repo"\s*:\s*"([A-Za-z0-9-]{1,39})/([A-Za-z0-9_-]{1,100})"\s*,\s*'
+        r'(?:"graded_status"\s*:\s*"[a-z_-]+"\s*,\s*)?'
+        r'"(?:run|run_id|judged_from)"\s*:\s*"'
+        r'(\1--\2-(?:gpt-[0-9]{1,2}-[a-z]{2,8}|claude-[a-z]{2,8}-[0-9]{1,2}-[0-9]{1,2})'
+        r'-[1-9][0-9]{18})"\s*[,}]', text)
+    spans = set()
+    for record in records:
+        names = record.group(1, 2)
+        if any(embedded_token(name) or opaque_secret(name) or re.search(r"[A-Za-z0-9]{32,}", name)
+               for name in names):
+            continue
+        if not any(opaque_secret(part) for name in names for part in re.split("[-_]", name)):
+            spans.add(record.span(3))
+    return spans
+
+
+def inline_placeholder(match: re.Match, kind: str) -> bool:
+    start, end = match.span(1)
+    line = match.string
+    if kind == "assigned-secret":
+        return (line[match.start() - 1:match.start()] == "`" and line[start - 1] in "\"'"
+                and re.fullmatch(r"<(?:secret|password|token|api[-_]key)>", match[1], re.I | re.ASCII) is not None
+                and line[end:end + 2] == line[start - 1] + "`")
+    return (kind == "credential-url" and line[start - 1:start] == "`"
+            and re.fullmatch(r"https?://\{\}:\{\}@…`[.,;:!?)]*", match[1]) is not None)
 
 
 def npm_integrity_spans(text: str, path: str) -> list[tuple[int, int]]:
@@ -399,9 +663,7 @@ def python_expression_spans(text: str, path: str) -> dict[str, list[tuple[int, i
                     spans["credential-url"].append((start + 1, end - 1))
                 value = node.value.removeprefix("--password=")
                 reference = re.fullmatch(r"secret://[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|\$\{AGENTLOCKER_SECRET_[A-Za-z0-9_]+\}|<your-password>", value)
-                embedded_secret = any(re.search(pattern.replace(r"\b", ""), value)
-                                      for kind, pattern in SECRET_PATTERNS.items()
-                                      if kind in {"github-token", "aws-key", "api-key", "jwt"})
+                embedded_secret = embedded_token(value)
                 embedded_secret |= any(opaque_secret(token) for token in re.findall(r"[A-Za-z0-9_+=-]{32,}", value))
                 expected_prefix = id(node) in expected_prefixes and node.value in {
                     "--password=" + "secret://", "--password=" + "${AGENTLOCKER_SECRET_"}
@@ -550,18 +812,23 @@ def commit_text(raw: bytes) -> bytes:
 
 
 EXPORT_IDENTITY = ("Release Export", "release-export")
-GENERIC_HOME_USERS = {"user", "username", "runner", "ubuntu", "root", "admin", "shared", "guest", "home", "you", "your-name", "yourname", "example"}
+GENERIC_HOME_USERS = {
+    "user", "username", "runner", "ubuntu", "root", "admin", "shared", "guest",
+    "home", "you", "your-name", "yourname", "example", "owner", "fixture", "person", "someone",
+    "example-user", "example-person", "example.org",
+}
 SANDBOX_HOME_COMPONENTS = {"cache", "config", "tmp"}
 
 
-def source_identity_terms(repo: Path) -> tuple[str, ...]:
+def source_identity_terms(repo: Path, public_names: frozenset[str] = frozenset()) -> tuple[str, ...]:
     terms = set()
     fields = git(repo, "log", "--all", "--reflog", "--format=%an%x00%ae%x00%cn%x00%ce%x00").decode("utf-8", "replace").split("\0")
     for name, email in zip(fields[0::2], fields[1::2]):
         name, email = name.strip(), email.strip()
         if name.endswith("[bot]") or email.casefold().split("@")[0] in {"noreply", "no-reply"}:
             continue
-        terms.add(name)
+        if name.casefold() not in public_names:
+            terms.add(name)
         if "@" in email and "noreply" not in email.casefold():
             terms.add(email)
     patches = git(repo, "log", "--all", "--reflog", "-p", "-m", "--no-ext-diff", "--no-textconv", "--format=").decode("utf-8", "replace")
@@ -576,9 +843,9 @@ def source_identity_terms(repo: Path) -> tuple[str, ...]:
     return tuple(sorted(term for term in terms if len(term) >= 3 and "�" not in term and term.casefold() not in export_identity))
 
 
-def export_terms(denylist: list[str], repo: Path) -> list[str]:
+def export_terms(denylist: list[str], repo: Path, public_names: frozenset[str] = frozenset()) -> list[str]:
     known = {term.casefold() for term in denylist if isinstance(term, str)}
-    return [*denylist, *(term for term in source_identity_terms(repo) if term.casefold() not in known)]
+    return [*denylist, *(term for term in source_identity_terms(repo, public_names) if term.casefold() not in known)]
 
 
 def match_path(path: str, patterns: list[str]) -> bool:
@@ -663,6 +930,107 @@ def archive_kind(raw: bytes) -> str | None:
     if raw.startswith(b"%PDF-"):
         return "pdf"
     return None
+
+
+def gzip_header_info(raw: bytes) -> tuple[int, list[bytes]] | None:
+    if len(raw) < 18 or raw[:2] != b"\x1f\x8b" or raw[2] != 8:
+        return None
+    flags = raw[3]
+    if flags & 0xE0:
+        return None
+    pos = 10
+    fields: list[bytes] = []
+    if flags & 0x04:
+        if pos + 2 > len(raw):
+            return None
+        xlen = int.from_bytes(raw[pos:pos + 2], "little")
+        pos += 2
+        if pos + xlen > len(raw):
+            return None
+        if xlen:
+            fields.append(raw[pos:pos + xlen])
+        pos += xlen
+    for bit in (0x08, 0x10):
+        if flags & bit:
+            end = raw.find(b"\0", pos)
+            if end < 0:
+                return None
+            if end > pos:
+                fields.append(raw[pos:end])
+            pos = end + 1
+    if flags & 0x02:
+        pos += 2
+    if pos + 8 > len(raw):
+        return None
+    return pos, fields
+
+
+def zip_member_data_range(raw: bytes, info: zipfile.ZipInfo, cd_offset: int) -> tuple[int, int] | None:
+    offset = info.header_offset
+    if offset < 0 or offset + 30 > cd_offset or raw[offset:offset + 4] != b"PK\x03\x04":
+        return None
+    name_len, extra_len = struct.unpack("<HH", raw[offset + 26:offset + 30])
+    data_start = offset + 30 + name_len + extra_len
+    data_end = data_start + info.compress_size
+    if info.compress_size < 0 or data_end > cd_offset:
+        return None
+    return data_start, data_end
+
+
+def mask_zip_compressed_data(raw: bytes) -> bytes | None:
+    """Zero each member's compressed payload in a valid ZIP so raw-byte scanning still inspects prefixes, gaps, local headers, central directory and trailing bytes."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            cd_offset = archive.start_dir
+            ranges: list[tuple[int, int, int]] = []
+            for info in archive.infolist():
+                span = zip_member_data_range(raw, info, cd_offset)
+                if span is None:
+                    return None
+                ranges.append((info.header_offset, span[0], span[1]))
+    except (zipfile.BadZipFile, EOFError, OSError, ValueError, struct.error):
+        return None
+    ranges.sort()
+    for index, (_, _, data_end) in enumerate(ranges):
+        if index + 1 < len(ranges) and data_end > ranges[index + 1][0]:
+            return None
+    masked = bytearray(raw)
+    for _, data_start, data_end in ranges:
+        if data_end > data_start:
+            masked[data_start:data_end] = b"\0" * (data_end - data_start)
+    return bytes(masked)
+
+
+def single_member_gzip_metadata(raw: bytes, limit: int) -> bytes | None:
+    """Return header metadata only when raw is a single gzip member that decompresses to EOF within limit with exactly its 8-byte trailer remaining."""
+    header = gzip_header_info(raw)
+    if header is None:
+        return None
+    pos, fields = header
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+    view = memoryview(raw)[pos:]
+    remaining = max(limit, 0)
+    first = True
+    try:
+        while not decoder.eof:
+            data = view if first else decoder.unconsumed_tail
+            first = False
+            if not data:
+                out = decoder.flush(1)
+                if len(out) > remaining or not decoder.eof:
+                    return None
+                break
+            out = decoder.decompress(data, min(1 << 20, remaining) if remaining else 1)
+            if len(out) > remaining:
+                return None
+            remaining -= len(out)
+            if not out and not decoder.eof and len(decoder.unconsumed_tail) >= len(data):
+                return None
+    except zlib.error:
+        return None
+    if len(decoder.unused_data) != 8:
+        return None
+    return b"\n".join(fields)
 
 
 def take(budget: list[int], size: int):
@@ -844,6 +1212,15 @@ def metadata_format(raw: bytes) -> str | None:
     return None
 
 
+def decodes_as_text(raw: bytes) -> bool:
+    encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+    try:
+        raw.decode(encoding)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def metadata_text(raw: bytes, budget: list[int], *, decoded: set[str] | None = None) -> tuple[bytes, set[str]]:
     """Decoded author, GPS, software and creator fields that raw-byte scanning cannot read, and coverage problems."""
     fields, problems = [], set()
@@ -923,7 +1300,8 @@ class Scanner:
             return "[path-" + fingerprint(original) + "]"
         if re.search(r"[0-9A-Fa-f]*:[0-9A-Fa-f:]+", path):
             return "[path-" + fingerprint(original) + "]"
-        if any(opaque_secret(value) for value in re.findall(r"[A-Za-z0-9_+=-]{32,}", path)):
+        if (any(opaque_secret(value) for value in re.findall(r"[A-Za-z0-9_+=-]{32,}", path))
+                or any(opaque_base64(m) for m in re.finditer(SLASH_BASE64, path))):
             return "[path-" + fingerprint(original) + "]"
         return path.replace("\n", "[newline]").replace("\r", "[return]").replace("\t", "[tab]")
 
@@ -950,7 +1328,7 @@ class Scanner:
         matched_legacy = matched_current = False
         reviewable_secret = category == "secrets" and kind in {"entropy", "assigned-secret", "credential-url"} and source_sha256 is not None
         reviewable_appsec = (scope == "export" and category == "application security"
-                             and kind.startswith(("bandit-", "opengrep-")) and source_sha256 is not None)
+                             and kind.startswith(("bandit-", "opengrep-", "shellcheck-")) and source_sha256 is not None)
         needs_reason = licence_review or kind == "denylist" or reviewable_secret
         reviewed_by = None
         published_review = None
@@ -1009,6 +1387,7 @@ class Scanner:
 
     def text(self, raw: bytes, scope: str, path: str, object_id: str | None = None, *, source: bool = True):
         self.stats[scope + "_bytes"] += len(raw)
+        remaining_zlib_bytes = MAX_METADATA_BYTES
         source_digest = hashlib.sha256(raw).hexdigest() if source else None
         # UTF-16 media metadata and text files still receive term/secret checks.
         encodings = ["utf-8"]
@@ -1018,6 +1397,8 @@ class Scanner:
             text = raw.decode(encoding, errors="replace")
             expressions = python_expression_spans(text, path) if source else {}
             integrity = npm_integrity_spans(text, path) if encoding == "utf-8" else []
+            runs = repository_run_spans(text) if source else set()
+            markdown = source and Path(path).suffix.lower() == ".md"
             for index, term in enumerate(self.terms):
                 pattern = re.escape(term)
                 alphabetic = term.isalpha()
@@ -1067,6 +1448,8 @@ class Scanner:
                         match = name.search(line, match.start() + 1)
                 for candidate in re.finditer(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]+(?:%[\w-]+)?(?![\w:])", line):
                     value = candidate.group()
+                    if value == "::1" and not re.match(r"\.\d", line[candidate.end():]):
+                        continue
                     if value == "::" and not (candidate.start() > 0 and line[candidate.start() - 1] in "\"'["):
                         continue  # classifier/prose punctuation, not an address literal
                     try:
@@ -1082,6 +1465,8 @@ class Scanner:
                         pattern = "(?=(" + pattern + "))"
                     for match in re.finditer(pattern, line):
                         group = match.lastindex or 0
+                        if markdown and kind in {"assigned-secret", "credential-url"} and inline_placeholder(match, kind):
+                            continue
                         if kind == "credential-url" and any(
                                 start == offset + match.start(group) and offset + match.end(group) >= end
                                 for start, end in expressions.get(kind, ())):
@@ -1092,15 +1477,28 @@ class Scanner:
                             continue
                         self.add(scope, "secrets", kind, path, number, match.group(group), object_id=object_id,
                                  source_sha256=source_digest, column=match.start(group) + 1)
-                for match in re.finditer(r"(?<![\w+/=-])[A-Za-z0-9_+=-]{32,}(?![\w+/=-])", line):
+                for match in ENTROPY_CANDIDATE.finditer(line):
                     value = match.group()
-                    # A hexadecimal content digest is not itself a credential. Explicit
-                    # key formats and labelled secrets above still take precedence.
-                    if opaque_secret(value) and not any(
+                    if (offset + match.start(), offset + match.end()) in runs:
+                        continue
+                    opaque = opaque_base64(match) if "/" in value else opaque_secret(value)
+                    if not opaque or (source and structured_entropy_match(match, path)) or any(
                             start <= offset + match.start() and offset + match.end() <= end
                             for start, end in integrity):
-                        self.add(scope, "secrets", "entropy", path, number, value, object_id=object_id,
-                                 source_sha256=source_digest, column=match.start() + 1)
+                        continue
+                    data = canonical_base64(value) if source else None
+                    if data is not None:
+                        if (len(data) == 51 and data.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+                                and re.search(r"(?<![\w-])ssh-ed25519 $", line[:match.start()])):
+                            continue
+                        payload = zlib_text(data, remaining_zlib_bytes)
+                        if payload is not None:
+                            remaining_zlib_bytes -= len(payload)
+                            self.text(payload, scope, f"{path}!zlib-{number}-{match.start() + 1}", object_id,
+                                      source=False)
+                            continue
+                    self.add(scope, "secrets", "entropy", path, number, value, object_id=object_id,
+                             source_sha256=source_digest, column=match.start() + 1)
                 offset += len(full_line)
             for kind, pattern in self.owner_patterns.items():
                 for match in re.finditer(pattern, text, re.I):
@@ -1112,7 +1510,20 @@ class Scanner:
             self.stats[scope + "_files"] += 1
             budget = [ARCHIVE_MAX_BYTES, ARCHIVE_MAX_MEMBERS]
         self.text(path.encode("utf-8", errors="surrogateescape"), scope, path, object_id, source=False)
-        self.text(raw, scope, path, object_id)
+        archive = archive_kind(raw)
+        if archive == "zip":
+            masked = mask_zip_compressed_data(raw)
+            self.text(raw if masked is None else masked, scope, path, object_id)
+        elif archive == "gzip":
+            gzip_meta = single_member_gzip_metadata(raw, budget[0])
+            if gzip_meta is None:
+                self.text(raw, scope, path, object_id)
+            else:
+                self.stats[scope + "_bytes"] += len(raw)
+                if gzip_meta:
+                    self.text(gzip_meta, scope, path + "!metadata", object_id)
+        else:
+            self.text(raw, scope, path, object_id)
         decoded: set[str] = set()
         limited = self.metadata(raw, scope, path, object_id, budget, decoded)
         member = Path(path.rsplit("!", 1)[-1])
@@ -1135,7 +1546,12 @@ class Scanner:
                 details["review_action"] = "Inspect the media for private content or exclude the asset."
             kind = "manual-review" if suffix in MEDIA or format_name == "PDF" else "binary-review"
             self.add(scope, "media", kind, path, value=raw, object_id=object_id, details=details)
-        if suffix not in MEDIA and format_name not in {"JPEG", "PNG"} and not limited and (archive_kind(raw) in {"zip", "tar", "gzip"} or suffix in {".zip", ".gz", ".tar", ".7z", ".exe", ".dll", ".so", ".sqlite", ".db", ".bin"} or (b"\0" in raw and not raw.startswith((b"\xff\xfe", b"\xfe\xff")))):
+        binary = suffix not in MEDIA and format_name not in {"JPEG", "PNG"} and (
+            archive in {"zip", "tar", "gzip"}
+            or suffix in {".zip", ".gz", ".tar", ".7z", ".exe", ".dll", ".so", ".sqlite", ".db", ".bin"}
+            or (b"\0" in raw and not raw.startswith((b"\xff\xfe", b"\xfe\xff")))
+        )
+        if not limited and (binary or (not archive and not format_name and not decodes_as_text(raw))):
             self.add(scope, "media", "binary-review", path, value=raw, object_id=object_id)
         if raw.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
             self.add(scope, "coverage", "lfs-content-not-scanned", path, value=raw, object_id=object_id)
@@ -1155,8 +1571,8 @@ class Scanner:
         return "archive-limit" in problems
 
     def deployment(self, raw: bytes, scope: str, path: str, object_id: str | None, member: str | None = None):
-        def flag(kind, line=0, value=raw):
-            self.add(scope, "deployment-config", kind, path, line, value, object_id=object_id)
+        def flag(kind, line=0, value=raw, category="deployment-config"):
+            self.add(scope, category, kind, path, line, value, object_id=object_id)
 
         self.deployment_rules(raw, path.replace("\\", "/").lower(), Path(path).name.lower(), flag)
         if member is not None:
@@ -1170,6 +1586,9 @@ class Scanner:
             flag("kubeconfig")
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
+        if re.search(AGENT_CONFIG_PATH, rel):
+            for number, value in agent_config_findings(text, name):
+                flag("literal-secret", number, value, "agent-config")
 
         def assignments(pattern):
             for number, line in enumerate(lines, 1):
@@ -1228,12 +1647,40 @@ class Scanner:
         try:
             if depth >= ARCHIVE_MAX_DEPTH:
                 raise ArchiveLimit
-            for name, data, folder in archive_members(kind, raw, path, budget):
-                if kind == "pdf":
-                    self.text(data, scope, path + "!" + name, object_id)
-                    self.metadata(b"%PDF-" + data, scope, path + "!" + name, object_id, budget, decoded)
-                else:
-                    limited |= self.file(data, scope, path + "!" + name, object_id, budget, depth + 1, name, is_directory=folder)
+            if kind == "zip":
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    for info in archive.infolist():
+                        if budget[1] <= 0:
+                            raise ArchiveLimit
+                        member_path = path + "!" + info.filename
+                        meta = b"\n".join(part for part in (info.comment, info.extra) if part)
+                        if meta:
+                            self.text(meta, scope, member_path + "!metadata", object_id)
+                        if info.file_size > budget[0]:
+                            self.text(member_path.encode("utf-8", errors="surrogateescape"), scope, member_path, object_id, source=False)
+                            raise ArchiveLimit
+                        take(budget, info.file_size)
+                        if info.is_dir():
+                            data = b""
+                        else:
+                            try:
+                                data = archive.read(info)
+                            except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, NotImplementedError, ValueError, zlib.error):
+                                self.text(member_path.encode("utf-8", errors="surrogateescape"), scope, member_path, object_id, source=False)
+                                span = zip_member_data_range(raw, info, archive.start_dir)
+                                member_raw = raw[span[0]:span[1]] if span is not None else raw
+                                if span is not None and member_raw:
+                                    self.text(member_raw, scope, member_path, object_id)
+                                self.add(scope, "coverage", "unreadable", member_path, value=member_raw, object_id=object_id)
+                                continue
+                        limited |= self.file(data, scope, member_path, object_id, budget, depth + 1, info.filename, is_directory=info.is_dir())
+            else:
+                for name, data, folder in archive_members(kind, raw, path, budget):
+                    if kind == "pdf":
+                        self.text(data, scope, path + "!" + name, object_id)
+                        self.metadata(b"%PDF-" + data, scope, path + "!" + name, object_id, budget, decoded)
+                    else:
+                        limited |= self.file(data, scope, path + "!" + name, object_id, budget, depth + 1, name, is_directory=folder)
         except ArchiveLimit:
             self.add(scope, "coverage", "archive-limit", path, value=raw, object_id=object_id)
             return True
@@ -1948,17 +2395,22 @@ def index_paths(target: Path, paths: list[str], commit: bool = True):
 
 def historical_licence_holders(raw: bytes) -> set[str]:
     year = r"[0-9]{4}(?: *[-–] *(?:[0-9]{4}|[0-9]{2}|present))?"
-    prefix = re.compile(r"(?:(?:Portions +)?Copyright\b *(?P<marker>\(c\)|©)?|(?P<symbol>\(c\)|©)) *"
+    prefix = re.compile(r"(?:(?P<spdx>SPDX-FileCopyrightText:) *(?:Copyright\b *)?(?:\(c\)|©)?"
+                        r"|(?:Portions +)?Copyright\b *(?P<marker>\(c\)|©)?|(?P<symbol>\(c\)|©)) *"
                         rf"(?P<years>{year}(?:[ ,]+{year})*(?:,? +|$))?", re.I)
     text = unicodedata.normalize("NFC", decode_licence(raw))
     lines = [" ".join(line.split()) for line in text.splitlines()]
     holders = set()
     for index, line in enumerate(lines):
         match = prefix.match(line)
-        if not match or not (match["marker"] or match["symbol"] or match["years"] or re.fullmatch(COPYRIGHT_LINE, line)):
+        if not match or not (match["spdx"] or match["marker"] or match["symbol"]
+                             or match["years"] or re.fullmatch(COPYRIGHT_LINE, line)):
             continue
         holder = line[match.end():]
-        if not holder and match["years"] and index + 1 < len(lines) and not prefix.match(lines[index + 1]):
+        if match["spdx"]:
+            if holder in {"NONE", "NOASSERTION"}:
+                continue
+        elif not holder and match["years"] and index + 1 < len(lines) and not prefix.match(lines[index + 1]):
             holder = lines[index + 1]
         if holder.rstrip(".").casefold() in MIT_PLACEHOLDER_HOLDERS:
             continue
@@ -2002,8 +2454,8 @@ def preserve_historical_attribution(repo: Path, target: Path, report: dict, term
             elif any(x in name for x in ("NOTICE", "UPSTREAM")):
                 oid = metadata.split()[2].decode()
                 old_raw = git(repo, "cat-file", "blob", oid)
-                current = re.sub(rb"\s+", b" ", candidate.read_bytes()).strip()
-                if all(re.sub(rb"\s+", b" ", line).strip() in current for line in old_raw.splitlines() if line.strip()):
+                current = {b" ".join(line.split()) for line in candidate.read_bytes().splitlines()}
+                if all(b" ".join(line.split()) in current for line in old_raw.splitlines() if line.strip()):
                     continue
                 kind, value = "historical-attribution-changed", re.sub(rb"\s+", b" ", old_raw).strip()
             elif name.startswith(("LICENSE", "COPYING")) and metadata.startswith((b"100644 ", b"100755 ")):
@@ -2457,6 +2909,9 @@ def licence_file_state(text: str) -> str:
         return "unknown"
     if not readable_licence(text):
         return licence_restriction(text)
+    # TypeScript 7.0.2 ships the complete Apache terms without the appendix.
+    if sha256(text.replace("\r\n", "\n").encode("utf-8")) == "a5e9f9b1575301c7a7a03508fdaa2e05a918cc17fd21c6e898096a96d6a34f61":
+        return "accepted"
     declarations = re.findall(r"^[ \t]*SPDX-License-Identifier:[ \t]*([^\r\n]+)$", text, re.I | re.M)
     body = re.sub(r"^[ \t]*SPDX-License-Identifier:[^\r\n]*", "", text, flags=re.I | re.M)
     declaration_states = [licence_expression(d) for d in declarations]
@@ -2706,6 +3161,57 @@ def verify_parent() -> Path:
     raise AuditError("verify-workspace-in-repository", "no temporary folder outside a Git checkout; set TMPDIR to one")
 
 
+def runner_test_count(output: bytes) -> int | None:
+    unittest_counts = re.findall(rb"^Ran ([0-9]{1,12}) tests? in [0-9.]+s\r?$", output, re.MULTILINE)
+    if unittest_counts:
+        return sum(map(int, unittest_counts))
+    if re.search(rb"^TAP version 13\r?$", output, re.MULTILINE):
+        tap_counts = re.findall(rb"^# tests ([0-9]{1,12})\r?$", output, re.MULTILINE)
+        if tap_counts:
+            return sum(map(int, tap_counts))
+    spec_counts = re.findall(r"^ℹ tests ([0-9]{1,12})\r?$".encode(), output, re.MULTILINE)
+    if spec_counts:
+        return sum(map(int, spec_counts))
+    summaries = re.findall(rb"^=*[ \t]*([0-9][a-z0-9, ]*|no tests ran) in [0-9.]+s(?: \([0-9:]+\))?[ \t]*=*\r?$",
+                           output, re.MULTILINE)
+    if summaries and summaries[-1] == b"no tests ran":
+        return 0
+    if summaries:
+        counts = re.findall(rb"\b([0-9]{1,12}) (?:passed|failed|skipped|xfailed|xpassed|errors?)\b", summaries[-1])
+        if counts:
+            return sum(map(int, counts))
+    return None
+
+
+def record_verify_step(result: dict, scanner: Scanner, item: dict, step: int, code: int, output: bytes,
+                       duration_ms: int, budget: int) -> bool:
+    role = item.get("role", "quickstart")
+    row = {"step": step, "role": role, "exit_code": code, "duration_ms": duration_ms,
+           "output_fingerprint": fingerprint(output)}
+    result["commands"].append(row)
+    path, line = item.get("file", "release-check.json"), item.get("line", 0)
+    if code:
+        details = {"role": role, "timeout": budget, "timeout_source": "manifest" if "timeout" in item else "cli"} if code == 124 else None
+        scanner.add("verification", "quality", "command-timeout" if code == 124 else "command-failed",
+                    path, line, output, details=details)
+        return False
+    if role == "tests":
+        count = runner_test_count(output)
+        row["test_count"] = count
+        if count is None:
+            row.update(status="incomplete", reason="count unavailable")
+            result["status"] = "incomplete"
+            scanner.add("verification", "quality", "test-count-unavailable", path, line,
+                        details={"reason": row["reason"]})
+            return False
+        if count == 0:
+            row.update(status="fail", reason="0 tests")
+            scanner.add("verification", "quality", "no-tests-run", path, line,
+                        details={"reason": row["reason"]})
+            return False
+    return True
+
+
 def verify(repo: Path, report_dir: Path, scanner: Scanner, manifest: dict, timeout: int,
            *, tool_exclusions: tuple[Path, ...] = (), backend: str = "host", host_fallback: bool = False) -> dict:
     results = []
@@ -2782,16 +3288,11 @@ def verify(repo: Path, report_dir: Path, scanner: Scanner, manifest: dict, timeo
                 return result
         environment = safe_environment(workspace / "home", bin_dir)
         for step, item in enumerate([*manifest["quickstart"], *manifest["checks"]], 1):
-            role, budget = item.get("role", "quickstart"), item.get("timeout", timeout)
+            budget = item.get("timeout", timeout)
             started = monotonic_ns()
             code, output = command(item["argv"], clean, environment, budget)
             duration_ms = (monotonic_ns() - started) // 1_000_000
-            results.append({"step": step, "role": role, "exit_code": code, "duration_ms": duration_ms,
-                            "output_fingerprint": fingerprint(output)})
-            if code:
-                details = {"role": role, "timeout": budget, "timeout_source": "manifest" if "timeout" in item else "cli"} if code == 124 else None
-                scanner.add("verification", "quality", "command-timeout" if code == 124 else "command-failed",
-                            item.get("file", "release-check.json"), item.get("line", 0), output, details=details)
+            if not record_verify_step(result, scanner, item, step, code, output, duration_ms, budget):
                 return result
         code, output = command([str(env_dir / "bin/python"), "-c", METADATA_SCRIPT], clean, environment, timeout)
         record_dependencies(result, code, output, clean, scanner, manifest)
@@ -2865,7 +3366,6 @@ def require_coldbox_interface(workspace: Path, timeout: int) -> None:
 
 
 def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int, tools: list[str], result: dict) -> dict:
-    results = result["commands"]
     log = hashlib.sha256()
     with tempfile.TemporaryDirectory(prefix="verify-", dir=verify_parent()) as tmp:
         workspace = Path(tmp)
@@ -2900,11 +3400,12 @@ def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int
                 raise BackendUnavailable("coldbox-image-unknown")
             result["environment"] = {"backend": "coldbox", "interface": COLDBOX_INTERFACE, "image": image}
             result["guest_id"] = name
-            archive = tempfile.SpooledTemporaryFile()
-            with tarfile.open(fileobj=archive, mode="w") as bundle:
-                bundle.add(clean, arcname="export")
-            archive.seek(0)
-            if run(["tar", "-xf", "-"], timeout, archive.read())[0]:
+            with tempfile.SpooledTemporaryFile() as archive:
+                with tarfile.open(fileobj=archive, mode="w") as bundle:
+                    bundle.add(clean, arcname="export")
+                archive.seek(0)
+                payload = archive.read()
+            if run(["tar", "-xf", "-"], timeout, payload)[0]:
                 raise BackendUnavailable("coldbox-transfer-failed")
             setup = f"set -e\n{VM_CLEAN_ENV} python3 -m venv venv\n" + "".join(
                 f"tool=$(command -v {shlex.quote(tool)}) || exit {10 + index}\nln -s \"$tool\" venv/bin/{shlex.quote(tool)}\n"
@@ -2918,16 +3419,11 @@ def verify_in_coldbox(repo: Path, scanner: Scanner, manifest: dict, timeout: int
                             details=venv_failure(output, scanner))
                 return result
             for step, item in enumerate(steps, 1):
-                role, budget = item.get("role", "quickstart"), item.get("timeout", timeout)
+                budget = item.get("timeout", timeout)
                 started = monotonic_ns()
                 code, output = shell(f"cd export && exec {VM_CLEAN_ENV} {shlex.join(item['argv'])} </dev/null\n", budget)
                 duration_ms = (monotonic_ns() - started) // 1_000_000
-                results.append({"step": step, "role": role, "exit_code": code, "duration_ms": duration_ms,
-                                "output_fingerprint": fingerprint(output)})
-                if code:
-                    details = {"role": role, "timeout": budget, "timeout_source": "manifest" if "timeout" in item else "cli"} if code == 124 else None
-                    scanner.add("verification", "quality", "command-timeout" if code == 124 else "command-failed",
-                                item.get("file", "release-check.json"), item.get("line", 0), output, details=details)
+                if not record_verify_step(result, scanner, item, step, code, output, duration_ms, budget):
                     return result
             code, output = shell(f"cd export && exec {VM_CLEAN_ENV} python -c {shlex.quote(METADATA_SCRIPT)} </dev/null\n", timeout)
             record_dependencies(result, code, output, clean, scanner, manifest)
@@ -2954,6 +3450,8 @@ def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanne
     verification_status = "not run"
     if verification.get("status") == "pass":
         verification_status = "checked"
+    elif verification.get("status") == "incomplete":
+        verification_status = "incomplete"
     elif verification.get("commands"):
         verification_status = "incomplete" if "unavailable" in verification.get("environment", {}) else "failed"
     categories = [
@@ -2966,6 +3464,7 @@ def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanne
          "installed dependency licences, reported by verification"),
         ("deployment settings", scanned, "Terraform state and variables, kubeconfigs, registry auth files, Kubernetes Secrets, "
          "literal secrets in Actions, Dockerfile and compose settings; self-hosted runners listed for review"),
+        ("agent settings", scanned, "credentials in .claude/settings*.json, .codex and .cursor allow rules, env entries and config values"),
         ("Embedded metadata", "checked" if decoded else "none decoded",
          f"{decoded} decoded and scanned for sensitive text" if decoded else "no supported metadata fields were decoded"),
         ("Unreadable metadata", "incomplete" if unreadable else "none reported",
@@ -2978,7 +3477,7 @@ def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanne
         ("application security", "not run", "no static or dynamic application security testing"),
         ("OCR", "not supported", "text inside images, including images in PDFs, is not read"),
         ("archives", scanned, "zip (docx/xlsx/pptx/jar), tar and gzip members and PDF Flate streams are expanded in memory and scanned; every archive is still listed for human review"),
-        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner, bandit and opengrep run only when selected for workflow export"),
+        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner, bandit, opengrep and shellcheck run only when selected for workflow export"),
         ("remote refs and unreachable objects", "not supported", "only local refs and reflogs are scanned"),
     ]
     excluded = {"default": [], "manifest": [], "allowlist": []}
@@ -3077,6 +3576,7 @@ def print_fail_findings(report: dict) -> None:
                       "quality": "add or fix the required document, test or verification command",
                       "coverage": "resolve the scan coverage gap and rerun the audit",
                       "deployment-config": "remove the deployment file or replace the literal value with a secret reference; rotate any exposed credential",
+                      "agent-config": "remove the agent settings file or the credential in its rule or env entry; rotate any exposed credential",
                       "media": "review the media and remove it or add an exact approval"}.get(category, "resolve the finding and rerun the audit")
             message = f"{kind} in {path}; {action} (see README)"
             if kind == "denylist":
@@ -3593,12 +4093,21 @@ def scaffold_cli(argv: list[str]) -> int:
         with (repo / args.file).open("x", encoding="utf-8") as output:
             output.write(text)
     except FileExistsError:
-        explain(f"{args.file} already exists")
+        if args.json:
+            print_cli_json({"outcome": "FAIL", "file": args.file, "error": "file-exists"}, True)
+        else:
+            explain(f"{args.file} already exists")
         return 1
     except (AuditError, OSError, RuntimeError):
-        explain(f"Could not create {args.file}")
+        if args.json:
+            print_cli_json({"outcome": "INCOMPLETE", "file": args.file, "error": "scaffold-unavailable"}, True)
+        else:
+            explain(f"Could not create {args.file}")
         return 2
-    print(f"Created {args.file}")
+    if args.json:
+        print_cli_json({"outcome": "PASS", "file": args.file}, True)
+    else:
+        print(f"Created {args.file}")
     return 0
 
 
@@ -3612,7 +4121,7 @@ def main(argv: list[str] | None = None, *, source_terms: tuple[str, ...] = (), c
     if argv and not legacy_repo and argv[0] in {"preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "make-public", "prune", "review", "sanitize", "release", "survey"}:
         from release_workflow import main as workflow_main
         return workflow_main(argv)
-    parser = PrivateParser(argv, description=__doc__, epilog="Workflow commands: preflight, plan, check, export, approve, publish, ship, status, confirm-public, make-public, prune, review, sanitize, release, survey. Use COMMAND --help.")
+    parser = PrivateParser(argv, description=__doc__, epilog="Commands: audit, scaffold, preflight, plan, check, export, approve, publish, ship, status, confirm-public, make-public, prune, review, sanitize, release, survey. Use COMMAND --help.")
     parser.add_argument("repo", type=Path, nargs="?")
     if parser.json_output:
         parser.add_argument("--version", action="store_true")

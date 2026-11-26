@@ -122,7 +122,7 @@ class DeploymentConfigTests(unittest.TestCase):
         for name, (path, raw) in FAILING.items():
             _, plain = outcome(path, raw)
             expected = [(f['kind'], f['line']) for f in plain]
-            for archive, packed in (('bundle.zip', zipped({path: raw})), ('bundle.tgz', gzip.compress(tarred({path: raw})))):
+            for archive, packed in (('bundle.zip', zipped({path: raw})), ('bundle.tgz', gzip.compress(tarred({path: raw}), mtime=0))):
                 with self.subTest(name, archive=archive):
                     _, findings = outcome(archive, packed)
                     member = archive + ('!bundle.tar!' if archive.endswith('.tgz') else '!') + path

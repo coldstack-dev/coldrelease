@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import test_release_check as fixtures
 
 
 REAL_BANDIT = shutil.which("bandit")
+REAL_SHELLCHECK = shutil.which("shellcheck")
 OSV_ADVISORY = {
     "schema_version": "1.6.0", "id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z",
     "aliases": ["CVE-2019-10906", "PYSEC-2019-217"], "summary": "Jinja2 sandbox escape via string formatting",
@@ -84,7 +86,7 @@ class WorkflowTests(unittest.TestCase):
         return subprocess.run(workflow.push_command(run, workflow.read_json(run / "approval.json")),
                               capture_output=True, check=check)
 
-    def export(self, scanners=("gitleaks",), run="first", fake=True):
+    def export(self, scanners=("gitleaks",), run="first", fake=True, target=None):
         flags = [flag for name in scanners for flag in ("--scanner", name)]
         with ExitStack() as stack:
             if fake:
@@ -92,7 +94,8 @@ class WorkflowTests(unittest.TestCase):
                 stack.enter_context(patch.object(workflow.shutil, "which", return_value=None))
             self.assert_status(self.cli("plan", *flags, run=run), "PASS")
             with patch.object(rc, "verify", side_effect=verified):
-                self.assert_status(self.cli("export", "--verify", run=run), "PASS")
+                flags = ["--target", str(target)] if target else []
+                self.assert_status(self.cli("export", "--verify", *flags, run=run), "PASS")
         directory = workflow.run_directory(self.repo, run)
         return directory / "attempts" / workflow.read_json(directory / "export.json")["attempt"]
 
@@ -120,6 +123,7 @@ class WorkflowTests(unittest.TestCase):
         folder = self.root / "fixture-bin"
         WorkflowTests.fake_trufflehog(self, 'print(json.dumps({"msg": "finished scanning"}))\n').rename(folder / "trufflehog")
         WorkflowTests.fake_bandit(self, {"errors": [], "results": []}, 0, binary=folder / "bandit")
+        WorkflowTests.fake_shellcheck(self, {"comments": []}, 0, binary=folder / "shellcheck")
         return env
 
     def fake_dependencies(self, name):
@@ -184,7 +188,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_verification_workspace_is_outside_the_source_repository(self):
         probe = "import os,subprocess,sys;sys.exit(subprocess.run(['git','-C',os.environ['TMPDIR'],'rev-parse','--show-toplevel'],capture_output=True).returncode == 0)"
-        manifest = {**self.testbed.manifest, "checks": [{"role": "tests", "argv": ["python", "-c", probe]}]}
+        manifest = {**self.testbed.manifest, "checks": [*self.testbed.manifest["checks"],
+                                                       {"role": "syntax", "argv": ["python", "-c", probe]}]}
         (self.repo / "release-check.json").write_text(json.dumps(manifest))
         self.testbed.commit("Probe enclosing repository")
         self.assert_status(self.cli("plan"), "PASS")
@@ -785,6 +790,32 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.remote_head(), head)
         self.assertEqual(self.remote_git("rev-list", "--parents", head), [head])
         self.assertEqual(self.published().get("parent", "missing"), None)
+
+    def test_approve_prints_branch_push_before_create_only_tag_push(self):
+        parent = self.public_history("Earlier public release")
+        self.export()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self.assert_status(self.cli("approve", *self.target_flags(),
+                                                 "--refresh-from", parent, "--release-tag", "v0.4.0"), "PASS")
+        release = shlex.quote(str(self.run / "release.git"))
+        head = result["release_head"]
+        lines = stderr.getvalue().splitlines()
+        branch = f"Next: git -C {release} push --force-with-lease=refs/heads/main:{parent} public {head}:refs/heads/main"
+        tag = f"git -C {release} push --force-with-lease=refs/tags/v0.4.0: public {head}:refs/tags/v0.4.0"
+        self.assertEqual(lines[lines.index(branch) + 1], tag)
+
+    def test_approve_prints_only_branch_push_without_release_tag(self):
+        self.export()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self.prepare()
+        release = shlex.quote(str(self.run / "release.git"))
+        head = result["release_head"]
+        lines = [line for line in stderr.getvalue().splitlines() if " push " in line]
+        self.assertEqual(lines, [
+            f"Next: git -C {release} push --force-with-lease=refs/heads/main: public {head}:refs/heads/main",
+        ])
 
     def test_a_public_head_that_moved_after_approval_stops_the_push_and_publish(self):
         self.public_history("Earlier public release")
@@ -1687,6 +1718,377 @@ sys.exit(1)
         self.assertIn("B602", stderr.getvalue())
         self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "bandit-b501")
 
+    def fake_shellcheck(self, report, code, version="0.11.0", *, binary=None):
+        binary = binary or self.root / "shellcheck"
+        binary.write_text('#!' + sys.executable + '\nimport json, sys\nargs = sys.argv[1:]\n'
+                          'if args == ["--version"]:\n'
+                          ' print("ShellCheck - shell script analysis tool\\nversion: ' + version + '\\nlicense: GPLv3"); sys.exit(0)\n'
+                          'if args == ["--help"]:\n'
+                          ' print("  -f FORMAT  --format=FORMAT\\n             --norc"); sys.exit(0)\n'
+                          'assert "--norc" in args and "--format=json1" in args\n'
+                          'assert "--" in args and len(args) > args.index("--") + 1\n'
+                          'print(' + repr(report if isinstance(report, str) else json.dumps(report)) + ')\n'
+                          'sys.exit(' + str(code) + ')\n')
+        binary.chmod(0o700)
+        return binary
+
+    def shellcheck_report(self, **overrides):
+        row = {"file": "install.sh", "line": 2, "endLine": 2, "column": 6, "endColumn": 10,
+               "level": "warning", "code": 2154, "message": "private scanner output", "fix": None}
+        return {"comments": [{**row, **overrides}]}
+
+    def which_shellcheck(self, binary):
+        real = shutil.which
+        return patch.object(workflow.shutil, "which",
+                            side_effect=lambda name, *a, **k: (str(binary) if binary is not None else None)
+                            if name == "shellcheck" else real(name, *a, **k))
+
+    def test_shellcheck_routing_and_unsupported_languages_fail_closed(self):
+        self.assertEqual(workflow.scanner_requirements(["app.py", "install.sh"])[0],
+                         ["bandit", "gitleaks", "shellcheck", "trufflehog"])
+        self.assertEqual(workflow.scanner_requirements(["scripts/setup.bash"])[0],
+                         ["gitleaks", "shellcheck", "trufflehog"])
+        self.assertEqual(workflow.scanner_requirements(["app.js", "install.sh"])[0],
+                         ["gitleaks", "opengrep", "shellcheck", "trufflehog"])
+        self.assertEqual(workflow.scanner_requirements(["main.go", "install.sh"])[0],
+                         ["gitleaks", "opengrep", "shellcheck", "trufflehog"])
+
+        (self.repo / "install.sh").write_text('#!/bin/sh\necho "ok"\n')
+        (self.repo / "main.go").write_text("package main\nfunc main() {}\n")
+        self.testbed.commit("Add shell and Go fixtures")
+        attempt = self.export()
+        receipt = workflow.read_json(attempt / "receipt.json")
+        opengrep = self.root / "opengrep"
+        opengrep.write_text("#!" + sys.executable + "\nimport json, pathlib, sys\n"
+                            'if sys.argv[1:] == ["--version"]:\n print("1.33.1"); sys.exit(0)\n'
+                            'pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text('
+                            'json.dumps({"results": [], "errors": [], "paths": {"scanned": []}}))\nsys.exit(0)\n')
+        opengrep.chmod(0o700)
+        with patch.object(workflow.shutil, "which", return_value=str(opengrep)):
+            result = workflow.scan_export(attempt, "opengrep", receipt, 60, self.repo)
+        self.assertEqual((result["outcome"], result.get("reason")), ("INCOMPLETE", "scanner-language-unsupported"))
+
+    def test_shellcheck_validates_reports_and_classifies_findings(self):
+        attempt_no_sh = self.export()
+        receipt_no_sh = workflow.read_json(attempt_no_sh / "receipt.json")
+        with self.which_shellcheck(self.fake_shellcheck({"comments": []}, 0)):
+            no_sh = workflow.scan_export(attempt_no_sh, "shellcheck", receipt_no_sh, 60, self.repo)
+        self.assertEqual((no_sh["outcome"], no_sh["coverage"], no_sh["findings"]), ("PASS", "not supported", []))
+
+        (self.repo / "install.sh").write_text('#!/bin/sh\necho "$1"\n')
+        self.testbed.commit("Add shell fixture")
+        attempt = self.export(run="second")
+        receipt = workflow.read_json(attempt / "receipt.json")
+        for report, code, expected in [
+            (self.shellcheck_report(level="error", code=1073), 1, ("FAIL", "scanner-findings", 1)),
+            (self.shellcheck_report(level="warning"), 1, ("FAIL", "scanner-findings", 1)),
+            (self.shellcheck_report(level="info", code=2086), 1, ("PASS", None, 1)),
+            (self.shellcheck_report(level="style", code=2006), 1, ("PASS", None, 1)),
+            ({"comments": []}, 0, ("PASS", None, 0)),
+            ({"comments": []}, 1, ("INCOMPLETE", "scanner-exit-code", None)),
+            ({"comments": []}, 2, ("INCOMPLETE", "scanner-exit-code", None)),
+            (self.shellcheck_report(file="../outside.sh"), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(file="README.md"), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(level="fatal"), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(code="2154"), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(code=True), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(line="2"), 1, ("INCOMPLETE", "scanner-report", None)),
+            (self.shellcheck_report(column=0), 1, ("INCOMPLETE", "scanner-report", None)),
+            ("not json", 0, ("INCOMPLETE", "scanner-report", None)),
+            ({}, 0, ("INCOMPLETE", "scanner-report", None)),
+            ({"comments": "invalid"}, 0, ("INCOMPLETE", "scanner-report", None)),
+        ]:
+            with self.subTest(expected=expected, report=report, code=code), \
+                    self.which_shellcheck(self.fake_shellcheck(report, code)):
+                result = workflow.scan_export(attempt, "shellcheck", receipt, 60, self.repo)
+            self.assertEqual((result["outcome"], result.get("reason")), expected[:2], result)
+            self.assertEqual(result["version"], "version: 0.11.0")
+            self.assertNotIn("private scanner output", json.dumps(result))
+            if expected[2] is not None:
+                self.assertEqual(len(result["findings"]), expected[2])
+        with self.which_shellcheck(self.fake_shellcheck(self.shellcheck_report(), 1)):
+            [finding] = workflow.scan_export(attempt, "shellcheck", receipt, 60, self.repo)["findings"]
+        self.assertEqual(finding, {"rule_id": "SC2154", "path": "install.sh", "line": 2, "column": 6, "severity": "warning"})
+        with self.which_shellcheck(self.fake_shellcheck(self.shellcheck_report(), 1, version="0.7.2")):
+            self.assertEqual(workflow.scan_export(attempt, "shellcheck", receipt, 60, self.repo)["reason"], "scanner-version")
+        with self.which_shellcheck(None):
+            self.assertEqual(workflow.scan_export(attempt, "shellcheck", receipt, 60, self.repo)["reason"], "scanner-missing")
+
+    def test_shellcheck_missing_binary_blocks_export_and_approval(self):
+        (self.repo / "install.sh").write_text('#!/bin/sh\necho "ok"\n')
+        self.testbed.commit("Add shell script")
+        with self.which_shellcheck(None), patch.object(rc, "verify", side_effect=verified):
+            planned = self.assert_status(self.cli("plan"), "PASS")
+            self.assertEqual(planned["required_scanners"], ["bandit", "gitleaks", "shellcheck", "trufflehog"])
+            exported = self.assert_status(self.cli("export", "--verify"), "INCOMPLETE")
+        self.assertIn({"name": "shellcheck", "outcome": "INCOMPLETE"}, exported["scanners"])
+        attempt = self.run / "attempts" / exported["attempt"]
+        [scan] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "shellcheck"]
+        self.assertEqual((scan["outcome"], scan["reason"]), ("INCOMPLETE", "scanner-missing"))
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "coverage-required")
+        self.assertFalse((self.run / "approval.json").exists())
+
+    def test_shellcheck_blocking_finding_requires_exact_review_and_binds_artifacts(self):
+        script = self.repo / "install.sh"
+        script.write_text('#!/bin/sh\necho "$foo"\n')
+        self.testbed.commit("Add shell script with warning")
+        shellcheck = self.fake_shellcheck(self.shellcheck_report(), 1)
+        with self.which_shellcheck(shellcheck), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan"), "PASS")
+            initial = self.assert_status(self.cli("export", "--verify"), "FAIL", "shellcheck-sc2154")
+            self.assertEqual(initial["outstanding_findings"], 1)
+            self.assertIn({"name": "shellcheck", "outcome": "FAIL"}, initial["scanners"])
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+            self.assertFalse((self.run / "approval.json").exists())
+            self.assertFalse((self.run / "release.git").exists())
+
+            reviewed = self.assert_status(self.review("a\nVerified synthetic shellcheck false positive.\n")[:2], "PASS")
+            self.assertEqual(reviewed["decisions"], {"approve": 1})
+            passed = self.assert_status(self.cli("export", "--verify"), "PASS")
+            attempt = self.run / "attempts" / passed["attempt"]
+            self.assertIn("shellcheck | PASS | candidate shell source", (attempt / "report.md").read_text())
+
+            self.fake_shellcheck(self.shellcheck_report(column=12), 1, binary=shellcheck)
+            self.assert_status(self.cli("export", "--verify"), "FAIL", "shellcheck-sc2154")
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+
+            self.fake_shellcheck(self.shellcheck_report(), 1, binary=shellcheck)
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+            script.write_text(script.read_text() + "\n")
+            self.testbed.commit("Change shell fixture bytes")
+            self.assert_status(self.cli("export", "--verify"), "FAIL", "shellcheck-sc2154")
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+
+            self.assert_status(self.review("a\nVerified updated synthetic shellcheck false positive.\n")[:2], "PASS")
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+            self.prepare()
+
+    def test_shellcheck_advisory_findings_report_and_still_approve(self):
+        (self.repo / "install.sh").write_text('#!/bin/sh\necho $1\n')
+        self.testbed.commit("Add shell script with advisory finding")
+        stderr = io.StringIO()
+        with self.which_shellcheck(self.fake_shellcheck(self.shellcheck_report(level="info", code=2086), 1)), \
+                patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
+            self.assert_status(self.cli("plan"), "PASS")
+            exported = self.assert_status(self.cli("export", "--verify"), "PASS")
+        self.assertIn("appsec: ShellCheck findings in @export (SC2086); see scanners.json", stderr.getvalue())
+        attempt = self.run / "attempts" / exported["attempt"]
+        [result] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "shellcheck"]
+        self.assertEqual((result["outcome"], [f["rule_id"] for f in result["findings"]]), ("PASS", ["SC2086"]))
+        appsec = next(c for c in workflow.read_json(attempt / "report.json")["coverage"]["categories"]
+                      if c["category"] == "application security")
+        self.assertEqual(appsec["status"], "checked")
+        self.assertIn("ShellCheck: checked", appsec["detail"])
+        self.prepare()
+        [binding] = [b for b in workflow.read_json(self.run / "approval.json")["scanners"] if b["name"] == "shellcheck"]
+        self.assertEqual(binding["result_sha256"], rc.sha256(rc.canonical_json(result)))
+
+    @unittest.skipUnless(REAL_SHELLCHECK, "shellcheck is not installed")
+    def test_real_shellcheck_blocks_findings_despite_shellcheckrc_and_passes_clean_python_and_shell_repo(self):
+        script = self.repo / "install.sh"
+        script.write_text('#!/bin/sh\necho "$unassigned_var"\n')
+        (self.repo / ".shellcheckrc").write_text("disable=SC2154\n")
+        self.testbed.commit("Add shell script with warning and .shellcheckrc suppression")
+        stderr = io.StringIO()
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified), redirect_stderr(stderr):
+            planned = self.assert_status(self.cli("plan", "--scanner", "shellcheck"), "PASS")
+            self.assertEqual(planned["required_scanners"], ["bandit", "gitleaks", "shellcheck", "trufflehog"])
+            failed = self.assert_status(self.cli("export", "--verify"), "FAIL", "shellcheck-sc2154")
+        self.assertEqual(failed["scanners"], [{"name": "bandit", "outcome": "PASS"}, {"name": "gitleaks", "outcome": "PASS"},
+                                              {"name": "shellcheck", "outcome": "FAIL"}, {"name": "trufflehog", "outcome": "PASS"}])
+        attempt = self.run / "attempts" / failed["attempt"]
+        self.assertTrue((attempt / "export" / ".shellcheckrc").is_file())
+        [scan] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "shellcheck"]
+        self.assertIn(("SC2154", "install.sh", 2, "warning"),
+                      {(f["rule_id"], f["path"], f["line"], f["severity"]) for f in scan["findings"]})
+        self.assertIn("SC2154", stderr.getvalue())
+        self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+
+        script.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "ok"\n')
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/helper.bash").write_text('#!/usr/bin/env bash\nset -euo pipefail\necho "clean"\n')
+        self.testbed.commit("Fix shell script and add clean bash script")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            clean_plan = self.assert_status(self.cli("plan", run="clean"), "PASS")
+            self.assertEqual(clean_plan["required_scanners"], ["bandit", "gitleaks", "shellcheck", "trufflehog"])
+            clean_export = self.assert_status(self.cli("export", "--verify", run="clean"), "PASS")
+            self.assertEqual(clean_export["scanners"], [{"name": name, "outcome": "PASS"}
+                                                        for name in ("bandit", "gitleaks", "shellcheck", "trufflehog")])
+            approved = self.assert_status(self.cli("approve", *self.target_flags(), run="clean"), "PASS")
+        self.assertEqual([s["name"] for s in approved["scanners"]], ["bandit", "gitleaks", "shellcheck", "trufflehog"])
+
+    def test_neutralize_shellcheck_directives_strips_disable_and_preserves_lines_and_shell(self):
+        source = (
+            b"#!/bin/sh\n"
+            b"# shellcheck disable=SC2154\n"
+            b"  #shellcheck disable='SC2154' disable=\"SC2086\" # note\n"
+            b"# shellcheck shell=sh disable=SC2154\n"
+            b"# shellcheck disable=all shell=bash # keep\r\n"
+            b"echo ok; # shellcheck disable=SC2154\n"
+            b"if true; then # shellcheck disable=SC2154\n"
+            b'echo "# shellcheck disable=SC2154"\n'
+            b"# shellcheck extended-analysis=false\n"
+            b"# shellcheck shell=sh\n"
+        )
+        expected = (
+            b"#!/bin/sh\n"
+            b"#\n"
+            b"  #\n"
+            b"# shellcheck shell=sh\n"
+            b"# shellcheck shell=bash # keep\r\n"
+            b"echo ok; #\n"
+            b"if true; then #\n"
+            b'echo "# shellcheck disable=SC2154"\n'
+            b"#\n"
+            b"# shellcheck shell=sh\n"
+        )
+        neutralized = workflow.neutralize_shellcheck_directives(source)
+        self.assertEqual(neutralized, expected)
+        self.assertEqual(len(neutralized.splitlines()), len(source.splitlines()))
+
+        multiline = (
+            b"#!/bin/sh\n"
+            b"printf '%s\\n' 'first\n"
+            b"# shellcheck disable=SC2154'\n"
+            b'msg="first\n'
+            b'# shellcheck disable=SC2154"\n'
+            b"cat <<'EOF'\n"
+            b"# shellcheck disable=SC2154\n"
+            b"EOF\n"
+            b"cat <<-EOF2\n"
+            b"\t# shellcheck disable=SC2154\n"
+            b"\tEOF2\n"
+            b"x=$((1 << 2))\n"
+            b"# shellcheck disable=SC2154\n"
+            b'echo "$x"\n'
+            b"cat <<< 'hello'\n"
+            b"# shellcheck disable=SC2154\n"
+            b"y=$(((1+(2)) << 3))\n"
+            b"# shellcheck disable=SC2154\n"
+            b'echo "$y"\n'
+        )
+        expected_multiline = (
+            b"#!/bin/sh\n"
+            b"printf '%s\\n' 'first\n"
+            b"# shellcheck disable=SC2154'\n"
+            b'msg="first\n'
+            b'# shellcheck disable=SC2154"\n'
+            b"cat <<'EOF'\n"
+            b"# shellcheck disable=SC2154\n"
+            b"EOF\n"
+            b"cat <<-EOF2\n"
+            b"\t# shellcheck disable=SC2154\n"
+            b"\tEOF2\n"
+            b"x=$((1 << 2))\n"
+            b"#\n"
+            b'echo "$x"\n'
+            b"cat <<< 'hello'\n"
+            b"#\n"
+            b"y=$(((1+(2)) << 3))\n"
+            b"#\n"
+            b'echo "$y"\n'
+        )
+        self.assertEqual(workflow.neutralize_shellcheck_directives(multiline), expected_multiline)
+
+    @unittest.skipUnless(REAL_SHELLCHECK, "shellcheck is not installed")
+    def test_real_shellcheck_preserves_multiline_strings_and_heredocs_containing_directives(self):
+        (self.repo / "multiline.sh").write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'first\n"
+            "# shellcheck disable=SC2154'\n"
+            'msg="double\n'
+            '# shellcheck disable=SC2154"\n'
+            'printf \'%s\\n\' "$msg"\n'
+            "cat <<'EOF'\n"
+            "# shellcheck disable=SC2154\n"
+            "EOF\n"
+            "cat <<-EOF2\n"
+            "\t# shellcheck disable=SC2154\n"
+            "\tEOF2\n"
+        )
+        self.testbed.commit("Add clean multiline string and heredoc shell fixture")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan"), "PASS")
+            passed = self.assert_status(self.cli("export", "--verify"), "PASS")
+            self.assertIn({"name": "shellcheck", "outcome": "PASS"}, passed["scanners"])
+            self.prepare()
+
+        (self.repo / "after_quote.sh").write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'first\n"
+            "# shellcheck disable=SC2154'\n"
+            "# shellcheck disable=SC2154\n"
+            'echo "$unassigned_after_quote"\n'
+        )
+        self.testbed.commit("Add real inline disable directive after closed multiline string")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan", run="after-quote"), "PASS")
+            failed = self.assert_status(self.cli("export", "--verify", run="after-quote"), "FAIL", "shellcheck-sc2154")
+            self.assertIn({"name": "shellcheck", "outcome": "FAIL"}, failed["scanners"])
+            attempt = workflow.run_directory(self.repo, "after-quote") / "attempts" / failed["attempt"]
+            [scan] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "shellcheck"]
+            self.assertIn(("SC2154", "after_quote.sh", 5, "warning"),
+                          {(f["rule_id"], f["path"], f["line"], f["severity"]) for f in scan["findings"]})
+
+        (self.repo / "herestring.bash").write_text(
+            "#!/usr/bin/env bash\n"
+            "cat <<< 'hello'\n"
+            "# shellcheck disable=SC2154\n"
+            'echo "$missing"\n'
+        )
+        (self.repo / "nested_arith.sh").write_text(
+            "#!/bin/sh\n"
+            "x=$(((1+(2)) << 3))\n"
+            'printf \'%s\\n\' "$x"\n'
+            "# shellcheck disable=SC2154\n"
+            'echo "$missing"\n'
+        )
+        self.testbed.commit("Add here-string and nested arithmetic shift fixtures with inline disable")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan", run="lexer-edges"), "PASS")
+            failed_edges = self.assert_status(self.cli("export", "--verify", run="lexer-edges"), "FAIL", "shellcheck-sc2154")
+            attempt_edges = workflow.run_directory(self.repo, "lexer-edges") / "attempts" / failed_edges["attempt"]
+            [scan_edges] = [r for r in workflow.read_json(attempt_edges / "scanners.json") if r["name"] == "shellcheck"]
+            found_edges = {(f["rule_id"], f["path"], f["line"], f["severity"]) for f in scan_edges["findings"]}
+            self.assertIn(("SC2154", "herestring.bash", 4, "warning"), found_edges)
+            self.assertIn(("SC2154", "nested_arith.sh", 5, "warning"), found_edges)
+
+    @unittest.skipUnless(REAL_SHELLCHECK, "shellcheck is not installed")
+    def test_real_shellcheck_ignores_inline_disable_directives_until_triage_or_fix(self):
+        script = self.repo / "-install.sh"
+        script.write_text('#!/bin/sh\n# shellcheck disable=SC2154\necho "$unassigned_var"\n')
+        dialect = self.repo / "lib.sh"
+        dialect.write_text('# shellcheck shell=sh disable=SC2154\necho "$other_unassigned"\n')
+        self.testbed.commit("Add shell scripts with inline shellcheck disable directives")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan"), "PASS")
+            failed = self.assert_status(self.cli("export", "--verify"), "FAIL", "shellcheck-sc2154")
+            self.assertIn({"name": "shellcheck", "outcome": "FAIL"}, failed["scanners"])
+            attempt = self.run / "attempts" / failed["attempt"]
+            [scan] = [r for r in workflow.read_json(attempt / "scanners.json") if r["name"] == "shellcheck"]
+            found = {(f["rule_id"], f["path"], f["line"], f["severity"]) for f in scan["findings"]}
+            self.assertIn(("SC2154", "-install.sh", 3, "warning"), found)
+            self.assertIn(("SC2154", "lib.sh", 2, "warning"), found)
+            self.assertNotIn("SC2148", {f["rule_id"] for f in scan["findings"]})
+            self.assert_status(self.cli("approve", *self.target_flags()), "INCOMPLETE", "scanner-not-pass")
+            self.assertFalse((self.run / "approval.json").exists())
+
+            reviewed = self.assert_status(
+                self.review("a\nVerified -install.sh false positive.\na\nVerified lib.sh false positive.\n")[:2],
+                "PASS",
+            )
+            self.assertEqual(reviewed["decisions"], {"approve": 2})
+            self.assert_status(self.cli("export", "--verify"), "PASS")
+            self.prepare()
+
+        script.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "ok"\n')
+        dialect.write_text('# shellcheck shell=sh\nprintf "%s\\n" "ok"\n')
+        self.testbed.commit("Fix shell scripts without inline suppressions")
+        with self.which_shellcheck(REAL_SHELLCHECK), patch.object(rc, "verify", side_effect=verified):
+            self.assert_status(self.cli("plan", run="fixed"), "PASS")
+            self.assert_status(self.cli("export", "--verify", run="fixed"), "PASS")
+            self.assert_status(self.cli("approve", *self.target_flags(), run="fixed"), "PASS")
+
     def test_record_edits_and_remote_alias_changes_are_rejected(self):
         self.export()
         self.prepare()
@@ -1952,6 +2354,43 @@ sys.exit(1)
             exported = self.assert_status(self.cli("export", "--verify"), "PASS")
         self.assertTrue((self.run / "attempts" / exported["attempt"] / "receipt.json").is_file())
         self.assertEqual(snapshot(), before)
+
+    def test_export_retention_prunes_oldest_unbound_attempts_across_runs(self):
+        with patch.object(workflow, "EXPORT_ATTEMPT_LIMIT", 3, create=True):
+            first = self.export()
+            self.prepare()
+            receipt = (first / "receipt.json").read_bytes()
+            older = self.export(run="older")
+            newer = self.export(run="newer")
+            self.assertTrue(older.is_dir())
+            latest = self.export(run="latest")
+        self.assertFalse(older.exists())
+        self.assertFalse((older.parent.parent / "export.json").exists())
+        self.assertTrue(newer.is_dir())
+        self.assertTrue(latest.is_dir())
+        self.assertEqual((first / "receipt.json").read_bytes(), receipt)
+
+    def test_export_retention_reports_protected_evidence_over_byte_budget(self):
+        approved = self.export()
+        self.prepare()
+        receipt = (approved / "receipt.json").read_bytes()
+        unbound = self.export(run="unbound")
+        diagnostic = io.StringIO()
+        with patch.object(workflow, "EXPORT_ATTEMPT_BYTES", 1, create=True), redirect_stderr(diagnostic):
+            latest = self.export(run="latest")
+        self.assertFalse(unbound.exists())
+        self.assertTrue(latest.is_dir())
+        self.assertEqual((approved / "receipt.json").read_bytes(), receipt)
+        self.assertIn("protected export evidence exceeds the retention budget", diagnostic.getvalue())
+
+    def test_export_retention_preserves_latest_export_for_each_target(self):
+        with patch.object(workflow, "EXPORT_ATTEMPT_LIMIT", 2, create=True):
+            oldest = self.export(run="oldest", target=self.remote)
+            other = self.export(run="other", target=self.root / "other.git")
+            latest = self.export(run="latest", target=self.remote)
+        self.assertFalse(oldest.exists())
+        self.assertTrue(other.is_dir())
+        self.assertTrue(latest.is_dir())
 
     def test_prune_removes_only_unbound_attempts_of_one_run(self):
         with patch.object(rc, "verify", side_effect=verified), patch.object(workflow, "scan_export", side_effect=self.passing_scan):

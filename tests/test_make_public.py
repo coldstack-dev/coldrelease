@@ -1,5 +1,7 @@
 import json
+import multiprocessing
 import os
+import shlex
 import signal
 import subprocess
 import unittest
@@ -16,6 +18,25 @@ RECOVER = ("gh api --hostname github.com --method PATCH repositories/456 -f visi
            "gh api --hostname github.com repositories/456 --jq .private")
 
 
+def crash_after_accept(repo, denylist, rewrite, approved, accepted):
+    git = rc.git
+
+    def local_git(repo, *args, **kwargs):
+        return git(repo, "-c", rewrite + "=" + first.TARGET, *args, **kwargs)
+
+    def github(timeout, *args):
+        if args[4:6] == ("GET", "repos/" + NAME):
+            return subprocess.CompletedProcess(args, 0, json.dumps(approved).encode(), b"")
+        if args[4:8] == ("PATCH", "repositories/456", "-f", "visibility=public"):
+            accepted.write_text("public")
+            os.kill(os.getpid(), signal.SIGKILL)
+        raise AssertionError(args)
+
+    with (patch.object(rc, "git", side_effect=local_git), patch.object(workflow.GITHUB, "gh", side_effect=github),
+          patch.object(os, "isatty", return_value=True), patch("sys.stdin", StringIO(NAME + "\n"))):
+        workflow.main(["make-public", str(repo), "--run", "first", "--denylist", str(denylist), "--use-git-credentials"])
+
+
 class MakePublicTests(unittest.TestCase):
     def setUp(self):
         self.base = first.FirstReleaseTests()
@@ -25,6 +46,7 @@ class MakePublicTests(unittest.TestCase):
         self.private_auth = self.server.expected_authorization
         self.patches = []
         self.fail_patch = set()
+        self.wait = self.enterContext(patch.object(workflow, "sleep", create=True))
         self.enterContext(patch.object(workflow.GITHUB, "gh", side_effect=self.github))
         self.base.metadata = None
         with self.base.flow.fake_gitleaks():
@@ -47,7 +69,7 @@ class MakePublicTests(unittest.TestCase):
             value = args[7].removeprefix("visibility=")
             self.patches.append(value)
             if value in self.fail_patch:
-                return subprocess.CompletedProcess(args, 1, b"", b"gh: boom\n")
+                return subprocess.CompletedProcess(args, 1, b"", b"gh: test provider failure (HTTP 422)\n")
             self.approved["visibility"] = value
             if value == "private":
                 self.server.expected_authorization = self.private_auth
@@ -121,11 +143,54 @@ class MakePublicTests(unittest.TestCase):
         self.assertEqual(json.loads((self.base.flow.run / "public-verified.json").read_text())["published_head"], self.head)
         self.assertEqual(self.base.command("status", "--json")[1]["state"], "public-verified")
 
+    def test_rollback_retries_the_approved_id_after_a_rejected_private_patch(self):
+        self.fail_patch.add("private")
+
+        def reject_once(*args):
+            result = self.github(*args)
+            if self.patches == ["public", "private"]:
+                self.fail_patch.clear()
+            return result
+
+        workflow.GITHUB.gh.side_effect = reject_once
+        with patch.object(workflow, "final_gate", side_effect=rc.AuditError("target-moved")):
+            code, value, err = self.make_public()
+        self.assertEqual((code, value["state"], value["reasons"]), (1, "flipped-back", ["target-moved"]), err)
+        self.assertEqual(self.patches, ["public", "private", "private"])
+        self.assert_still_private()
+
+    def test_anonymous_clone_recovers_when_visibility_propagates(self):
+        self.wait.side_effect = lambda _: setattr(self.server, "expected_authorization", None)
+        code, value, err = self.make_public()
+        self.assertEqual((code, value["state"], self.patches), (0, "public-verified", ["public"]), err)
+        self.wait.assert_called_once_with(2)
+        self.assertEqual(value["public_gate"]["outcome"], "PASS")
+
+    def test_printed_make_public_and_confirmation_use_credentials_only_for_the_private_check(self):
+        status = self.base.command("status", "--json", "--use-git-credentials")[1]
+        self.assertIn("omit --use-git-credentials", workflow.status_text(status))
+        argv = shlex.split(status["then"])
+        self.assertEqual(argv[:2], ["coldrelease", "make-public"])
+        self.assertIn("--use-git-credentials", argv)
+        self.readable_after_flip()
+        with patch.object(os, "isatty", return_value=True), patch("sys.stdin", StringIO(NAME + "\n")):
+            code, _, err = self.base.provider.main(argv[1:])
+        self.assertEqual(code, 0, err)
+        status = self.base.command("status", "--json", "--use-git-credentials")[1]
+        confirm = shlex.split(status["next"])
+        self.assertEqual(confirm[:2], ["coldrelease", "confirm-public"])
+        self.assertNotIn("--use-git-credentials", confirm)
+        self.assertEqual(self.base.provider.main(confirm[1:])[0], 0)
+        code, result, _ = self.base.command("confirm-public", "--use-git-credentials")
+        self.assertEqual((code, result["reasons"]), (2, ["git-credentials-selection"]))
+        self.assertIn("omit --use-git-credentials", result["detail"])
+
     def test_flips_back_to_private_when_confirm_public_does_not_pass(self):
         code, value, err = self.make_public()
         self.assertEqual((code, value["outcome"], value["reasons"]), (1, "FAIL", ["published-clone-failed"]), err)
         self.assertEqual((value["state"], value["flip_back"]), ("flipped-back", {"private": True, "repository_id": 456}))
         self.assertEqual(self.patches, ["public", "private"])
+        self.assertEqual([call.args[0] for call in self.wait.call_args_list], [2, 4, 8])
         self.assert_still_private()
 
     def test_flips_back_when_the_gate_raises(self):
@@ -141,6 +206,8 @@ class MakePublicTests(unittest.TestCase):
         self.assertEqual((code, value["state"], value["reasons"]),
                          (1, "flip-back-failed", ["published-clone-failed", "flip-back-failed"]), err)
         self.assertEqual(value["flip_back"], {"private": False})
+        self.assertIn("Private PATCH: HTTP 422. Visibility readback: public.", err)
+        self.assertEqual(self.patches, ["public"] + ["private"] * 4)
         self.assertIn("ALERT: flip-back to private FAILED", err)
         self.assertIn("repository 456 (" + NAME + ") may still be public. Run now: " + RECOVER + "\n", err)
 
@@ -226,6 +293,87 @@ class MakePublicTests(unittest.TestCase):
         self.assertEqual((code, value["reasons"]), (1, ["target-moved"]), err)
         self.assertEqual(self.patches, [])
         self.assertEqual(self.approved["visibility"], "private")
+
+    def test_hard_stop_after_public_patch_requires_recovery_on_resume(self):
+        accepted = self.base.provider.project_root / "provider-public"
+        child = multiprocessing.get_context("spawn").Process(target=crash_after_accept, args=(
+            self.base.flow.repo, self.base.flow.testbed.denylist, self.base.rewrite, self.approved, accepted))
+        child.start()
+        try:
+            child.join(60)
+            self.assertEqual(child.exitcode, -signal.SIGKILL)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+            child.close()
+        self.assertEqual(accepted.read_text(), "public")
+        self.assertFalse((self.base.flow.run / "public-verified.json").exists())
+        self.approved["visibility"] = accepted.read_text()
+        self.base.metadata = {**self.approved, "id": 789, "visibility": "private"}
+        commands = [("status", "--json"), ("release", *self.base.flags, "--first-release"),
+                    ("ship", *self.base.flags)]
+        for command in commands:
+            with self.subTest(command=command[0]):
+                workflow.GITHUB.gh.reset_mock()
+                code, value, err = self.base.command(*command)
+                self.assertEqual((code, value.get("state")), (2, "unverified-public"), err)
+                self.assertEqual(workflow.GITHUB.gh.call_args.args[5:7], ("GET", "repositories/456"))
+                self.assertEqual((value["repository_id"], value["next"]), (456, RECOVER))
+                self.assertNotIn("make-public", json.dumps(value))
+        code, value, err = self.make_public()
+        self.assertEqual((code, value.get("state")), (2, "unverified-public"), err)
+        self.assertNotIn("Type ", err)
+        self.assertEqual(self.patches, [])
+
+        self.server.expected_authorization = None
+        self.base.metadata["visibility"] = "public"
+        code, value, err = self.base.command("confirm-public")
+        self.assertEqual((code, value["reasons"]), (1, ["target-moved"]), err)
+        self.assertFalse((self.base.flow.run / "public-verified.json").exists())
+        self.base.metadata = self.approved
+        code, value, err = self.base.command("confirm-public")
+        self.assertEqual((code, value["state"]), (0, "public-verified"), err)
+        self.assertEqual(self.base.command("status", "--json")[1]["state"], "public-verified")
+
+    def test_intent_directory_sync_failure_prevents_the_public_request(self):
+        run = self.base.flow.run
+        fsync = os.fsync
+
+        def fail_directory_sync(fd):
+            if os.path.samestat(os.fstat(fd), run.stat()):
+                if not (run / "visibility-intent.json").exists():
+                    return fsync(fd)
+                self.assertEqual(workflow.read_json(run / "visibility-intent.json"),
+                                 {"repository_id": 456, "published_head": self.head})
+                raise OSError("directory sync failed")
+            fsync(fd)
+
+        with patch.object(os, "fsync", side_effect=fail_directory_sync):
+            code, value, err = self.make_public()
+        self.assertEqual((code, value["reasons"]), (2, ["workflow-incomplete"]), err)
+        self.assertEqual(self.patches, [])
+        self.assert_still_private()
+        self.assertEqual(self.base.command("status", "--json")[1]["state"], "ready-to-publish")
+        self.readable_after_flip()
+        code, value, err = self.make_public()
+        self.assertEqual((code, value["state"], self.patches), (0, "public-verified", ["public"]), err)
+
+    def test_unanswered_public_request_stays_blocked_when_private_or_unreadable(self):
+        self.lose_response.add("public")
+        self.assertEqual(self.make_public()[1]["state"], "flip-back-indeterminate")
+        for response in (b"true", b"unknown"):
+            with self.subTest(response=response), patch.object(workflow.GITHUB, "gh", return_value=
+                    subprocess.CompletedProcess([], 0, response, b"")) as gh:
+                code, value, err = self.base.command("status", "--json")
+                self.assertEqual((code, value.get("state")), (2, "visibility-indeterminate"), err)
+                if response == b"true":
+                    self.assertIn("Repository 456 currently reads private. This run cannot be reused", value["next"])
+                    self.assertIn("If it stays private, recovery is complete.", value["next"])
+                    self.assertIn("If it becomes public, run: " + RECOVER, value["next"])
+                else:
+                    self.assertEqual(value["next"], RECOVER)
+                self.assertEqual(gh.call_args.args[5:7], ("GET", "repositories/456"))
 
     def test_flips_back_when_interrupted_after_the_public_patch(self):
         with patch.object(workflow, "final_gate", side_effect=KeyboardInterrupt):

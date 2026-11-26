@@ -166,7 +166,7 @@ class StrictReceiptTests(unittest.TestCase):
         target = self.testbed.root / "export"
         payload = (f"from pathlib import Path; target = Path(bytes.fromhex('{bytes(target).hex()}').decode()); "
                    "(target / 'late.txt').write_text('Hidden' + 'Person')")
-        self.testbed.manifest["checks"].append({"role": "tests", "argv": ["python", "-c", payload]})
+        self.testbed.manifest["checks"].append({"role": "syntax", "argv": ["python", "-c", payload]})
         (self.testbed.repo / "release-check.json").write_text(json.dumps(self.testbed.manifest))
         self.testbed.commit("Add candidate mutation check")
         code, out, err = self.testbed.run_cli("--verify", "--export", str(target))

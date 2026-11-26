@@ -73,6 +73,21 @@ class AuditTests(unittest.TestCase):
             code = rc.main([str(self.repo), "--denylist", str(self.denylist), "--reports", str(self.root / "reports"), *args])
         return code, out.getvalue(), err.getvalue()
 
+    def test_source_identity_terms_ignore_generic_home_users(self):
+        placeholders = (
+            "owner", "fixture", "person", "someone", "example-user", "example-person", "example.org",
+        )
+        (self.repo / "paths.txt").write_text(
+            "".join(f"/home/{user}/project\n" for user in placeholders)
+            + "/home/ArchiveMaintainer/project\n"
+        )
+        self.commit("Add example home paths")
+
+        terms = rc.source_identity_terms(self.repo)
+
+        self.assertEqual(set(placeholders).intersection(terms), set())
+        self.assertIn("ArchiveMaintainer", terms)
+
     def test_audit_error_reason_is_reported_and_stays_incomplete(self):
         code, out, err = self.run_cli("--reports", str(self.repo / "out"))
         self.assertEqual(code, 2)
@@ -364,6 +379,36 @@ class AuditTests(unittest.TestCase):
         report = json.loads(sorted((self.root / "reports").rglob("report.json"))[-1].read_text())
         self.assertTrue(any(f["kind"] == "historical-attribution-changed" for f in report["export"]["findings"]))
 
+    def test_export_blocks_a_longer_name_replacing_a_notice_holder(self):
+        notice = self.repo / "NOTICE"
+        notice.write_text("Copyright 2020 Example\n")
+        self.commit("Record an upstream notice")
+        notice.write_text("Copyright 2020 Examples\n")
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "export"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+    def test_export_blocks_removed_spdx_holder_in_nested_copying(self):
+        path = self.repo / "docs/COPYING"
+        path.parent.mkdir()
+        path.write_text("BSD License\nSPDX-FileCopyrightText: 2020 Example\n")
+        self.commit("Record SPDX attribution")
+        path.write_text("BSD License\n")
+        self.commit("Remove SPDX attribution")
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "export"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("historical-attribution-changed", err)
+
+    def test_spdx_copyright_fields_identify_only_named_holders(self):
+        notices = b"""SPDX-FileCopyrightText: Example
+SPDX-FileCopyrightText: Copyright (c) 2019-2020 Example
+SPDX-FileCopyrightText: NONE
+SPDX-FileCopyrightText: NOASSERTION
+SPDX-FileCopyrightText: 2020
+BSD License
+"""
+        self.assertEqual(rc.historical_licence_holders(notices), {"Example"})
+
     def test_export_preserves_historical_licence_holders(self):
         for filename, header, holder in (
             ("LICENSE", "Copyright (c) 2019 ", "Original Holder"),
@@ -470,6 +515,13 @@ class AuditTests(unittest.TestCase):
         (self.repo / "release-check.json").write_text(json.dumps({**self.manifest, "approvals": approvals}))
         code, out, err = self.run_cli("--verify", "--export", str(self.root / "reviewed-export"))
         self.assertEqual(code, 0, out + err)
+        (self.repo / "assets/tool.bin").write_bytes(b"changed\0binary")
+        (self.repo / "assets/photo.jpg").write_bytes(jpeg(tiff({0x0131: "Editor 2.0"}, gps=True)))
+        code, out, err = self.run_cli("--verify", "--export", str(self.root / "changed-export"))
+        self.assertEqual(code, 1, out + err)
+        report = json.loads(sorted((self.root / "reports").rglob("report.json"))[-1].read_text())
+        self.assertLessEqual({("binary-review", "assets/tool.bin"), ("manual-review", "assets/photo.jpg")},
+                             {(f["kind"], f["path"]) for f in report["export"]["findings"] if not f["reviewed"]})
 
     def test_export_blocks_replacing_third_party_licence_holder(self):
         path = self.repo / "LICENSE"
@@ -535,6 +587,19 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         call.assert_not_called()
 
+    def test_runner_count_reads_summaries_but_not_collection(self):
+        cases = [
+            (b"= 2 passed, 1 warning in 70.03s (0:01:10) =\n", 2),
+            (b"no tests ran in 0.01s\n", 0),
+            (b"collected 2 items\n", None),
+            (b"TAP version 13\n1..0\n# tests 0\n# pass 0\n", 0),
+            (b"TAP version 13\n1..2\n# tests 2\n# pass 2\n", 2),
+            ("ℹ tests 0\nℹ pass 0\n".encode(), 0),
+        ]
+        for output, count in cases:
+            with self.subTest(output=output):
+                self.assertEqual(rc.runner_test_count(output), count)
+
     def test_clean_clone_quickstart_and_tests_run_without_inherited_credentials(self):
         scanner = rc.Scanner(self.terms)
         with patch.dict(os.environ, {"GITHUB_TOKEN": "never-inherit-testbed"}):
@@ -550,12 +615,14 @@ class AuditTests(unittest.TestCase):
         self.git("-C", str(self.root), "init", "-q")
         scratch = self.root / ".scratch"
         scratch.mkdir()
+        fallback = self.root.parent
         probe = ("import os,subprocess,sys\n"
                  "found = lambda cwd: subprocess.run(['git', 'rev-parse', '--git-dir'], cwd=cwd, capture_output=True).returncode == 0\n"
                  "sys.exit(0 if found('.') and not found(os.environ['TMPDIR']) else 1)")
-        manifest = {**self.manifest, "checks": [{"role": "tests", "argv": ["python", "-c", probe]}]}
+        manifest = {**self.manifest, "checks": [*self.manifest["checks"],
+                                                {"role": "syntax", "argv": ["python", "-c", probe]}]}
         scanner = rc.Scanner(self.terms)
-        with patch.object(rc.tempfile, "tempdir", str(scratch)):
+        with patch.object(rc.tempfile, "tempdir", str(scratch)), patch.object(rc, "TEMP_FALLBACKS", (str(fallback),)):
             result = rc.verify(self.repo, self.root, scanner, manifest, 30)
         self.assertEqual(result["status"], "pass", scanner.findings)
 

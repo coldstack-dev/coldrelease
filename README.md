@@ -31,8 +31,7 @@ standard library.
 
 On Debian or Ubuntu, install the prerequisites as root first. Minimal images can
 lack Python and Git, and stock images lack `python3-venv`, without which
-`python3 -m venv` fails with `ensurepip is not available`. Then install
-[gitleaks](https://github.com/gitleaks/gitleaks) on your `PATH` for the demo:
+`python3 -m venv` fails with `ensurepip is not available`.
 
 ```sh
 apt-get update
@@ -50,17 +49,33 @@ coldrelease --build-info
 coldrelease --help
 ```
 
+### Try an offline audit
+
+From the root of a Git worktree, run:
+
+```sh
+coldrelease audit .
+```
+
+See [Offline worktree audit](#offline-worktree-audit) for exit codes and scaffolding.
+
 ### Try the release workflow on a demo
 
 Start in the clone with the virtual environment active and Gitleaks, TruffleHog,
-and Bandit on your `PATH`. The demo uses an external denylist and a local bare
-repository. If `~/.coldlocker/release-denylist.sha256` is absent, the demo sets
-it to the demo denylist's hash.
+and Bandit on your `PATH`. Run the whole block together. It creates a private
+temporary directory for the sample source, disposable home, and local bare
+target. It stops on setup failure.
 
 ```sh
-mkdir -p ~/coldrelease-demo/.github/ISSUE_TEMPLATE ~/coldrelease-demo/tests ~/demo-private
-cp LICENSE ~/coldrelease-demo/
-cd ~/coldrelease-demo
+env -i PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" GIT_CONFIG_NOSYSTEM=1 sh <<'DEMO'
+set -eu
+umask 077
+demo_dir=$(mktemp -d "$TMPDIR/coldrelease-demo.XXXXXXXX")
+demo_dir=$(cd "$demo_dir" && pwd -P)
+export HOME="$demo_dir/home" TMPDIR="$demo_dir/tmp"
+mkdir -p "$HOME/.coldlocker" "$TMPDIR" "$demo_dir/source/.github/ISSUE_TEMPLATE" "$demo_dir/source/tests"
+cp LICENSE "$demo_dir/source/"
+cd "$demo_dir/source"
 printf '# Demo\n\npython -m unittest discover -s tests -q\n\n## Limitations\n\nNone known.\n' > README.md
 printf 'Open a pull request.\n' > CONTRIBUTING.md
 printf 'Report security issues privately.\n' > SECURITY.md
@@ -70,39 +85,31 @@ printf '{"quickstart": [{"file": "README.md", "line": 3, "argv": ["python", "-m"
 git init -q -b main
 git add .
 git -c user.name='Demo contributors' -c user.email=demo commit -qm 'Initial demo'
-printf '["internal-project", "Example Contact"]\n' > ~/demo-private/terms.json
-test -e ~/.coldlocker/release-denylist.sha256 || { mkdir -p ~/.coldlocker && sha256sum ~/demo-private/terms.json | cut -c1-64 > ~/.coldlocker/release-denylist.sha256; }
-git init -q --bare ~/coldrelease-demo-public.git
+denylist="$demo_dir/terms.json"
+target="$demo_dir/public.git"
+printf '["internal-project", "Example Contact"]\n' > "$denylist"
+hash=$(sha256sum "$denylist")
+printf '%s\n' "${hash%% *}" > "$HOME/.coldlocker/release-denylist.sha256"
+git init -q --bare "$target"
+
+coldrelease preflight . --run demo --denylist "$denylist"
+coldrelease plan . --run demo --denylist "$denylist"
+coldrelease export . --run demo --denylist "$denylist" --verify
+coldrelease approve . --run demo --denylist "$denylist" --verify --target "$target" --ref refs/heads/main
+status=$(coldrelease status . --run demo --denylist "$denylist")
+push=$(printf '%s\n' "$status" | sed -n 's/^next: //p')
+test -n "$push"
+eval "$push"
+coldrelease publish . --run demo --denylist "$denylist" --verify --target "$target" --ref refs/heads/main
+git --git-dir "$target" log --oneline main
+printf 'Demo files: %s\n' "$demo_dir"
+DEMO
 ```
 
-Then run the workflow: preflight, plan, export with verification,
-approve, and the guarded push and publish that `status` prints.
-
-```sh
-coldrelease preflight ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json
-coldrelease plan ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json
-coldrelease export ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --verify
-coldrelease approve ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --verify --target ~/coldrelease-demo-public.git --ref refs/heads/main
-eval "$(coldrelease status ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json | sed -n 's/^next: //p')"
-coldrelease publish ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json --verify --target ~/coldrelease-demo-public.git --ref refs/heads/main
-git --git-dir ~/coldrelease-demo-public.git log --oneline main
-```
-
-Each `coldrelease` step prints JSON with `"outcome": "PASS"`, and the last command
-shows the single fresh commit that was published. `status` printed the exact
-`git push --force-with-lease` that `approve` prepared as `next`, and `publish` as
-`then`, which pushes nothing and only records what the push did. Run them as two
-commands: the publication guard allows the push only on its own. A local target has no
-publication guard; for a GitHub target the Coldlocker guard checks that push
-against the record `approve` wrote (see
-[the guided release](docs/coldrelease-workflow.md#approve-and-push-through-the-publication-guard)).
-Run state lives outside the source in
-`$XDG_STATE_HOME/coldrelease/runs/<source>-<hash>/<run>/` (default `~/.local/state`, mode 0700).
-`plan` wrote the run's `public-export.txt`; review it before `export`.
-To see where a run is and the exact next command, run
-`coldrelease status ~/coldrelease-demo --run demo --denylist ~/demo-private/terms.json`.
-Instead of running the steps one by one, [`coldrelease release`](docs/coldrelease-workflow.md#release-every-step-in-one-guided-command)
-runs every step that needs no decision and stops only for one.
+Each workflow step prints JSON with `"outcome": "PASS"`. The Git log shows the
+single fresh commit. The printed demo directory contains the run state under
+`home/.local/state/coldrelease/runs/`. The plan's `public-export.txt` lists the
+files selected for export.
 
 ### Your own repository
 
@@ -277,6 +284,12 @@ their results do not establish that the candidate is the latest published export
   `env:`/`with:`, Dockerfile `ENV`/`ARG` and compose `environment:` all fail.
   `${{ secrets.TOKEN }}` and `${VAR}` references pass. `runs-on: self-hosted`
   gives `manual-review`; approve it by exact scope, kind, path and fingerprint.
+- Agent settings (`agent-config`): in `.claude/settings.json`,
+  `.claude/settings.local.json` and files under `.codex/` or `.cursor/`, literal
+  values for secret-named keys or env assignments (including inside allow-rule
+  commands such as `Bash(API_TOKEN=... make)`), `Authorization:` headers,
+  `curl -u user:pass`, `mysql -p...` and URL passwords all fail. `$VAR`
+  references, `*` wildcards and `<placeholders>` pass.
 - Standard MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause or ISC root license wording,
   one licence across all root license files, and metadata consistency; dependency metadata and
   license-file evidence after installation. Dependency-free `package.json` projects
@@ -600,8 +613,9 @@ and are not listed, but tracked files are scanned and exported even when they ma
 (local refs, plus `HEAD` and `reflogs`), and a residual-risk statement. Secrets and
 personal data are `incomplete` while any coverage finding is unresolved.
 The export records external scanner outcomes in `scanners.json`. Bandit findings
-with high severity and high confidence and Opengrep ERROR findings block approval
-until you fix them or review the exact finding as a false positive.
+with high severity and high confidence, Opengrep ERROR findings, and ShellCheck
+error and warning findings block approval until you fix them or review the exact
+finding as a false positive.
 Outside the workflow export, application security is `not run`. OCR is `not supported`.
 With an export, the exit code follows the export outcome; the original repository
 can still have history findings.
@@ -800,6 +814,8 @@ export before publishing.
 
 Use `coldrelease scaffold FILE [REPO]` to create one of the files below.
 Scaffolding refuses to overwrite an existing path.
+Add `--json` for a versioned result. The exit codes are 0 when the file is
+created, 1 when it already exists, and 2 when the operation is incomplete.
 
 - `.env.example` lists variable names from local dotenv files with blank
   values. It uses `APP_SETTING=` when it finds no keys.

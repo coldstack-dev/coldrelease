@@ -5,10 +5,12 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -172,17 +174,30 @@ def vm_exec(args):
         raise Usage('give a command after the VM name')
     with state() as root:
         path, left = vm_dir(root, args.name)
+    stdin = None
+    if command == ['sh', '-s']:
+        script = sys.stdin.buffer.read()
+        marker = b' python3 -m venv venv\n'
+        if marker in script:
+            script = script.replace(marker, f' {shlex.quote(sys.executable)} -m venv venv\n'.encode(), 1)
+        stdin = tempfile.TemporaryFile()
+        stdin.write(script)
+        stdin.seek(0)
     try:
-        process = subprocess.Popen(command, cwd=path, start_new_session=True)
-    except FileNotFoundError:
-        print(f'fake: {command[0]}: command not found', file=sys.stderr)
-        return 127
-    try:
-        return process.wait(timeout=left)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        raise NoAnswer(f'{args.name} reached its TTL') from None
+        try:
+            process = subprocess.Popen(command, cwd=path, stdin=stdin, start_new_session=True)
+        except FileNotFoundError:
+            print(f'fake: {command[0]}: command not found', file=sys.stderr)
+            return 127
+        try:
+            return process.wait(timeout=left)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise NoAnswer(f'{args.name} reached its TTL') from None
+    finally:
+        if stdin is not None:
+            stdin.close()
 
 
 def vm_down(args):

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from time import monotonic, sleep
 import urllib.parse
 
 import release_check as rc
@@ -27,14 +28,16 @@ from release_templates import TEMPLATES
 COMMANDS = ("preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "make-public", "prune", "review", "sanitize", "release", "survey")
 SCANNER_SCOPES = {"gitleaks": "candidate Git history", "trufflehog": "candidate Git history",
                   "osv-scanner": "candidate dependency inventory", "bandit": "candidate Python source",
-                  "opengrep": "candidate JavaScript and TypeScript source"}
+                  "opengrep": "candidate JavaScript and TypeScript source",
+                  "shellcheck": "candidate shell source"}
 SCANNERS = tuple(SCANNER_SCOPES)
 SECRET_SCANNERS = ("gitleaks", "trufflehog")
-APPSEC_SCANNERS = {"bandit": "Bandit", "opengrep": "Opengrep"}
+APPSEC_SCANNERS = {"bandit": "Bandit", "opengrep": "Opengrep", "shellcheck": "ShellCheck"}
 OPENGREP_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+SHELLCHECK_SUFFIXES = {".sh", ".bash"}
 OTHER_SOURCE_SUFFIXES = OPENGREP_SUFFIXES | {
     ".c", ".cc", ".cpp", ".cs", ".dart", ".ex", ".exs", ".fs", ".go", ".h", ".hpp", ".java", ".kt",
-    ".kts", ".lua", ".php", ".pl", ".ps1", ".r", ".rb", ".rs", ".scala", ".sh", ".swift", ".vue",
+    ".kts", ".lua", ".php", ".pl", ".ps1", ".r", ".rb", ".rs", ".scala", ".swift", ".vue",
 }
 PYTHON_LOCKS = ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml")
 MANIFEST_LOCKS = {
@@ -51,8 +54,12 @@ DEPENDENCY_LOCKS = {name for locks in MANIFEST_LOCKS.values() for name in locks}
 OSV_BLOCKING_SEVERITIES = {"HIGH", "CRITICAL"}
 MINIMUM_VERSIONS = {"osv-scanner": (r"osv-scanner version: (\d+)\.(\d+)\.(\d+)", (2, 5, 1)),
                     "bandit": (r"bandit (\d+)\.(\d+)\.(\d+)", (1, 8, 0)),
-                    "opengrep": (r"(\d+)\.(\d+)\.(\d+)", (1, 33, 1))}
+                    "opengrep": (r"(\d+)\.(\d+)\.(\d+)", (1, 33, 1)),
+                    "shellcheck": (r"version: (\d+)\.(\d+)\.(\d+)", (0, 8, 0))}
 BANDIT_LEVELS = {"UNDEFINED", "LOW", "MEDIUM", "HIGH"}
+SHELLCHECK_LEVELS = {"error", "warning", "info", "style"}
+SHELLCHECK_BLOCKING_LEVELS = {"error", "warning"}
+SHELLCHECK_DIRECTIVE = re.compile(r"^(#[ \t]*shellcheck)([ \t]+)(.*)$")
 OPENGREP_RULES = b"""rules:
   - id: javascript-dynamic-eval
     languages: [javascript, typescript]
@@ -66,9 +73,11 @@ NOTICE = "PASS means the declared checks passed; it does not guarantee safety."
 GUARD_REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 RECORD_MAX_AGE_DAYS = 7
 PREFLIGHT_CACHE_LIMIT = 64
+EXPORT_ATTEMPT_LIMIT = 64
+EXPORT_ATTEMPT_BYTES = 1024 ** 3
 APPROVAL_KEYS = {"schema_version", "receipt_sha256", "source_head", "source_tree", "scanners", "target", "ref",
                  "expected_public_head", "release_head", "denylist", "recipe", "allowlist", "allowlist_diff", "changes_sha256",
-                 "target_visibility", "first_release_repository_id"}
+                 "target_visibility", "first_release_repository_id", "release_tag"}
 RECIPE_KEYS = ("quickstart", "checks", "verify_tools")
 RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 REVIEW_DECISIONS = ("approve", "exclude", "fix")
@@ -88,18 +97,21 @@ def read_json(path):
     return json.loads(path.read_bytes(), object_pairs_hook=rc.unique_json_object)
 
 
-def write_json(path, value):
-    write_bytes(path, rc.canonical_json(value) + b"\n")
+def write_json(path, value, *, replace=False):
+    write_bytes(path, rc.canonical_json(value) + b"\n", replace=replace)
 
 
-def write_bytes(path, data):
+def write_bytes(path, data, *, replace=False):
     fd, temp = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temp, path)
+        if replace:
+            os.replace(temp, path)
+        else:
+            os.link(temp, path)
     finally:
         with suppress(OSError):
             os.unlink(temp)
@@ -794,16 +806,26 @@ def write_evidence(attempt, report, manifest, name):
     items = [*manifest["quickstart"], *manifest["checks"]]
     verification = report["verification"]
     rows = verification["commands"]
-    steps = [{"step": f"{row['role']} {row['step']}", "command": shlex.join(items[row["step"] - 1]["argv"]),
-              "status": "fail" if row["exit_code"] else "pass", "duration_ms": row["duration_ms"], "inputs_hash": None,
-              **({"failing_excerpt": f"exit {row['exit_code']}"} if row["exit_code"] else {})} for row in rows]
-    failed = [row for row in rows if row["exit_code"]]
+    steps = []
+    for row in rows:
+        status = row.get("status", "fail" if row["exit_code"] else "pass")
+        step = {"step": f"{row['role']} {row['step']}", "command": shlex.join(items[row["step"] - 1]["argv"]),
+                "status": "skip" if status == "incomplete" else status,
+                "duration_ms": row["duration_ms"], "inputs_hash": None}
+        if status == "fail":
+            step["failing_excerpt"] = row.get("reason", f"exit {row['exit_code']}")
+        steps.append(step)
+    failed = next((row for row, step in zip(rows, steps) if step["status"] == "fail"), None)
+    incomplete = next((row for row, step in zip(rows, steps) if step["status"] == "skip"), None)
     kinds = sorted({f["kind"] for f in report["findings"] if f["scope"] == "verification"})
     detail = ", ".join(kinds) or "verification " + verification["status"]
-    if failed and failed[0]["exit_code"] == 124:
+    if failed and failed["exit_code"] == 124:
         failure = {"class": "harness", "cause": "timeout", "detail": detail}
     elif failed:
-        failure = {"class": "product", "cause": "test_failure" if failed[0]["role"] == "tests" else "behavior_mismatch", "detail": detail}
+        failure = {"class": "product", "cause": "test_failure" if failed["role"] == "tests" else "behavior_mismatch",
+                   "detail": failed.get("reason", detail)}
+    elif incomplete:
+        failure = {"class": "harness", "cause": "skipped_step", "detail": incomplete["reason"]}
     elif verification["status"] == "pass" and steps and not any(
             f["scope"] == "verification" and f["category"] == "quality" for f in report["findings"]):
         failure = None
@@ -855,6 +877,8 @@ def scanner_requirements(paths):
         suffix = path.suffix.lower()
         if suffix == ".py":
             required.add("bandit")
+        if suffix in SHELLCHECK_SUFFIXES:
+            required.add("shellcheck")
         if opengrep_source(path):
             required.add("opengrep")
         locks = MANIFEST_LOCKS.get(path.name)
@@ -877,7 +901,7 @@ def tracked_export_paths(repo, head="HEAD"):
     return sorted(os.fsdecode(p) for p in rc.git(repo, "ls-tree", "-r", "--name-only", "-z", head).split(b"\0") if p)
 
 
-def scanner_argv(name, binary, root, clone, head):
+def scanner_argv(name, binary, root, clone, head, targets=()):
     if name == "osv-scanner":
         offline = ["--offline", "--offline-vulnerabilities"] if rc.env_value("OSV_DB") else []
         return [binary, "scan", "source", "--recursive", "--no-ignore", "--allow-no-lockfiles", "--all-packages", *offline,
@@ -889,6 +913,8 @@ def scanner_argv(name, binary, root, clone, head):
         return [binary, "scan", "--config", str(root / "opengrep.yml"), "--disable-version-check",
                 "--disable-nosem", "--no-git-ignore", "--x-ignore-semgrepignore-files", "--max-target-bytes=0",
                 "--no-rewrite-rule-ids", "--json", "--output", str(root / "results.json"), "--error", "."]
+    if name == "shellcheck":
+        return [binary, "--norc", "--format=json1", *(("--", *targets) if targets else ())]
     if name == "gitleaks":
         return [binary, "git", str(clone), "--config", str(root / "gitleaks.toml"), "--gitleaks-ignore-path", str(root),
                 "--ignore-gitleaks-allow", "--redact", "--no-banner", "--exit-code", "1",
@@ -908,11 +934,11 @@ def require_supported_flags(name, binary, timeout):
     with tempfile.TemporaryDirectory(prefix="scanner-") as tmp:
         root = Path(tmp)
         env = scanner_environment(name, root)
-        subcommand = {"osv-scanner": ["scan", "source"], "bandit": [], "opengrep": ["scan"]}.get(name, ["git"])
+        subcommand = {"osv-scanner": ["scan", "source"], "bandit": [], "opengrep": ["scan"], "shellcheck": []}.get(name, ["git"])
         _, output = rc.command([binary, *subcommand, "--help"], root, env, timeout)
         argv = scanner_argv(name, binary, root, root / "export", "HEAD")
     text = output.decode(errors="replace")
-    flags = sorted({arg.split("=")[0] for arg in argv if arg.startswith("--")})
+    flags = sorted({arg.split("=")[0] for arg in argv if arg.startswith("--") and arg != "--"})
     missing = [flag for flag in flags if not re.search(r"(?<![\w-])--(?:\[no-\])?" + re.escape(flag[2:]) + r"(?![\w-])", text)]
     if missing:
         raise rc.AuditError("scanner-unsupported", name + " lacks " + " ".join(missing))
@@ -929,7 +955,9 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
             env = scanner_environment(name, root)
             code, version = rc.command([binary, "version" if name == "gitleaks" else "--version"], root, env, timeout)
             require(code == 0 and version.strip(), "scanner-version")
-            result["version"] = version.decode(errors="replace").strip().splitlines()[0]
+            lines = version.decode(errors="replace").strip().splitlines()
+            result["version"] = (next((line.strip() for line in lines if line.strip().startswith("version:")), lines[0])
+                                 if name == "shellcheck" else lines[0])
             if name in MINIMUM_VERSIONS:
                 pattern, minimum = MINIMUM_VERSIONS[name]
                 found = re.fullmatch(pattern, result["version"])
@@ -954,8 +982,22 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
                 if database:
                     require(Path(database).is_dir(), "scanner-database-missing")
                     env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(Path(database).resolve())
-            cwd = clone if name == "opengrep" else root
-            code, output = rc.command(scanner_argv(name, binary, root, clone, export_identity["export_head"]), cwd, env, timeout)
+            shell_files = ([p for p in tracked_export_paths(clone) if Path(p).suffix.lower() in SHELLCHECK_SUFFIXES]
+                           if name == "shellcheck" else ())
+            if name == "shellcheck" and not shell_files:
+                code, output = 0, b'{"comments":[]}'
+            else:
+                if name == "shellcheck":
+                    mirror = root / "shellcheck"
+                    for rel in shell_files:
+                        target = mirror / rel
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        target.write_bytes(neutralize_shellcheck_directives((clone / rel).read_bytes()))
+                    cwd = mirror
+                else:
+                    cwd = clone if name == "opengrep" else root
+                code, output = rc.command(scanner_argv(name, binary, root, clone, export_identity["export_head"], shell_files),
+                                          cwd, env, timeout)
             require(code != 124, "scanner-timeout")
             require(not (name == "osv-scanner" and b"no offline version of the OSV database" in output), "scanner-database-missing")
             require(code in ({0, 183} if name == "trufflehog" else {0, 1}), "scanner-exit-code")
@@ -978,22 +1020,32 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
                          for path, locks in manifests.items()):
                     coverage_error = "dependency-lock-unscanned"
             elif name in APPSEC_SCANNERS:
-                report = root / "results.json"
-                try:
-                    data = read_json(report)
-                except (OSError, ValueError) as error:
-                    raise rc.AuditError("scanner-report") from error
                 appsec = appsec if appsec is not None else rc.Scanner([])
-                if name == "bandit":
-                    result["findings"] = bandit_findings(data, clone, appsec)
-                    scanned = data["metrics"].keys() - {"_totals"}
+                if name == "shellcheck":
+                    try:
+                        data = json.loads(output, object_pairs_hook=rc.unique_json_object)
+                    except (ValueError, UnicodeDecodeError) as error:
+                        raise rc.AuditError("scanner-report") from error
+                    result["findings"] = shellcheck_findings(data, clone, appsec, shell_files)
+                    scanned = shell_files
+                    output_bytes = output
                 else:
-                    result["findings"] = opengrep_findings(data, clone, appsec)
-                    scanned = data["paths"]["scanned"]
+                    report = root / "results.json"
+                    try:
+                        output_bytes = report.read_bytes()
+                        data = json.loads(output_bytes, object_pairs_hook=rc.unique_json_object)
+                    except (OSError, ValueError, UnicodeDecodeError) as error:
+                        raise rc.AuditError("scanner-report") from error
+                    if name == "bandit":
+                        result["findings"] = bandit_findings(data, clone, appsec)
+                        scanned = data["metrics"].keys() - {"_totals"}
+                    else:
+                        result["findings"] = opengrep_findings(data, clone, appsec)
+                        scanned = data["paths"]["scanned"]
                 result["coverage"] = "checked" if scanned else "not supported"
                 reported = bool(result["findings"])
                 finding = any(not f["reviewed"] for f in appsec.findings)
-                result["output_sha256"] = rc.sha256(report.read_bytes())
+                result["output_sha256"] = rc.sha256(output_bytes)
             elif name == "gitleaks":
                 report = root / "results.json"
                 rows = read_json(report)
@@ -1011,7 +1063,7 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
             require((finding if reported is None else reported) or code == 0, "scanner-exit-code")
             if not finding and name in APPSEC_SCANNERS:
                 paths = tracked_export_paths(clone)
-                supported = {".py"} if name == "bandit" else OPENGREP_SUFFIXES
+                supported = {".py"} if name == "bandit" else SHELLCHECK_SUFFIXES if name == "shellcheck" else OPENGREP_SUFFIXES
                 expected = {p for p in paths if Path(p).suffix.lower() in supported}
                 require(name != "opengrep" or all(p in expected or not opengrep_source(Path(p)) for p in paths),
                         "scanner-language-unsupported")
@@ -1135,6 +1187,212 @@ def opengrep_findings(data, clone, scanner):
             scanner.add("export", "application security", "opengrep-" + rule, relative,
                         line=start["line"], value=identity, source_sha256=rc.sha256(path.read_bytes()))
     return sorted(findings, key=lambda f: (f["path"], f["line"], f["rule_id"]))
+
+
+def parse_heredoc_delimiter(body, index):
+    strip_tabs = index < len(body) and body[index] == "-"
+    if strip_tabs:
+        index += 1
+    while index < len(body) and body[index] in " \t":
+        index += 1
+    delimiter = []
+    while index < len(body):
+        char = body[index]
+        if char in " \t;&|()<>#":
+            break
+        if char == "\\":
+            if index + 1 < len(body):
+                delimiter.append(body[index + 1])
+                index += 2
+            else:
+                index += 1
+        elif char in "'\"":
+            quote = char
+            index += 1
+            while index < len(body) and body[index] != quote:
+                if quote == '"' and body[index] == "\\" and index + 1 < len(body):
+                    delimiter.append(body[index + 1])
+                    index += 2
+                else:
+                    delimiter.append(body[index])
+                    index += 1
+            if index < len(body):
+                index += 1
+        else:
+            delimiter.append(char)
+            index += 1
+    return ("".join(delimiter), strip_tabs) if delimiter else None, index
+
+
+def neutralize_shellcheck_comment(comment):
+    match = SHELLCHECK_DIRECTIVE.match(comment)
+    if not match:
+        return comment
+    prefix, space, rest = match.groups()
+    kept, trailing, dropped = [], "", False
+    position = 0
+    while position < len(rest):
+        while position < len(rest) and rest[position] in " \t":
+            position += 1
+        if position >= len(rest):
+            break
+        if rest[position] == "#":
+            trailing = rest[position:]
+            break
+        token_start = position
+        quote = None
+        while position < len(rest):
+            char = rest[position]
+            if quote:
+                if char == quote:
+                    quote = None
+                position += 1
+            elif char in "'\"":
+                quote = char
+                position += 1
+            elif char in " \t#":
+                break
+            else:
+                position += 1
+        token = rest[token_start:position]
+        key = token.partition("=")[0] if "=" in token else ""
+        if key in {"disable", "extended-analysis"}:
+            dropped = True
+        else:
+            kept.append(token)
+    if not dropped:
+        return comment
+    return (f"{prefix}{space}{' '.join(kept)}" + (f" {trailing}" if trailing else "")
+            if kept else "#")
+
+
+def neutralize_shellcheck_directives(raw):
+    out = []
+    in_single = in_double = in_ansi_single = False
+    arith_parens = []
+    pending_heredocs = []
+    active_heredoc = None
+    continued_word = False
+    for raw_line in raw.splitlines(keepends=True):
+        line = raw_line.decode("latin-1")
+        eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+        body = line[:-len(eol)] if eol else line
+        if active_heredoc is not None:
+            delimiter, strip_tabs = active_heredoc
+            candidate = body.lstrip("\t") if strip_tabs else body
+            if candidate == delimiter:
+                active_heredoc = pending_heredocs.pop(0) if pending_heredocs else None
+            out.append(raw_line)
+            continue
+        escaped = False
+        word_start = not continued_word
+        pre_escape_word_start = True
+        continued_word = False
+        index = 0
+        while index < len(body):
+            char = body[index]
+            if escaped:
+                escaped = False
+                word_start = False
+            elif in_single:
+                if char == "'":
+                    in_single = False
+                word_start = False
+            elif in_ansi_single:
+                if char == "\\":
+                    escaped = True
+                elif char == "'":
+                    in_ansi_single = False
+                word_start = False
+            elif in_double:
+                if char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_double = False
+                word_start = False
+            elif char == "#" and word_start and not arith_parens:
+                body = body[:index] + neutralize_shellcheck_comment(body[index:])
+                break
+            elif char == "\\":
+                pre_escape_word_start = word_start
+                escaped = True
+                word_start = False
+            elif body[index:index + 3] == "$((":
+                arith_parens.append(0)
+                word_start = False
+                index += 3
+                continue
+            elif not arith_parens and word_start and body[index:index + 2] == "((":
+                arith_parens.append(0)
+                word_start = False
+                index += 2
+                continue
+            elif arith_parens and char == "(":
+                arith_parens[-1] += 1
+                word_start = False
+            elif arith_parens and arith_parens[-1] > 0 and char == ")":
+                arith_parens[-1] -= 1
+                word_start = False
+            elif arith_parens and arith_parens[-1] == 0 and body[index:index + 2] == "))":
+                arith_parens.pop()
+                word_start = False
+                index += 2
+                continue
+            elif body[index:index + 2] == "$'":
+                in_ansi_single = True
+                word_start = False
+                index += 2
+                continue
+            elif char == "'":
+                in_single = True
+                word_start = False
+            elif char == '"':
+                in_double = True
+                word_start = False
+            elif not arith_parens and body[index:index + 3] == "<<<":
+                word_start = False
+                index += 3
+                continue
+            elif not arith_parens and body[index:index + 2] == "<<":
+                spec, index = parse_heredoc_delimiter(body, index + 2)
+                if spec is not None:
+                    pending_heredocs.append(spec)
+                word_start = False
+                continue
+            else:
+                word_start = char in " \t;&|()"
+            index += 1
+        if escaped and not (in_single or in_double or in_ansi_single):
+            continued_word = not pre_escape_word_start
+        if pending_heredocs and not (in_single or in_double or in_ansi_single) and not escaped:
+            active_heredoc = pending_heredocs.pop(0)
+        out.append((body + eol).encode("latin-1"))
+    return b"".join(out)
+
+
+def shellcheck_findings(data, clone, scanner, targets):
+    require(isinstance(data, dict) and isinstance(data.get("comments"), list), "scanner-report")
+    base = clone.resolve()
+    scanned = {(base / path).resolve() for path in targets}
+    require(all(path.is_relative_to(base) and path.is_file() for path in scanned), "scanner-report")
+    findings = []
+    for row in data["comments"]:
+        require(isinstance(row, dict) and isinstance(row.get("file"), str) and row["file"]
+                and type(row.get("code")) is int and row["code"] > 0
+                and type(row.get("line")) is int and row["line"] > 0
+                and type(row.get("column")) is int and row["column"] > 0
+                and isinstance(row.get("level"), str) and row["level"] in SHELLCHECK_LEVELS, "scanner-report")
+        path = (base / row["file"]).resolve()
+        require(path in scanned and path.is_relative_to(base) and path.is_file(), "scanner-report")
+        relative = path.relative_to(base).as_posix()
+        rule_id = f"SC{row['code']}"
+        findings.append({"rule_id": rule_id, "path": scanner.safe_path(relative),
+                         "line": row["line"], "column": row["column"], "severity": row["level"]})
+        if row["level"] in SHELLCHECK_BLOCKING_LEVELS:
+            identity = rc.canonical_json([rule_id, row["line"], row["column"], row["level"]])
+            scanner.add("export", "application security", "shellcheck-" + rule_id.lower(), relative,
+                        line=row["line"], value=identity, source_sha256=rc.sha256(path.read_bytes()))
+    return sorted(findings, key=lambda f: (f["path"], f["line"], f["column"], f["rule_id"]))
 
 
 def scanner_result_passed(result):
@@ -1280,6 +1538,45 @@ def public_head(repo, target, ref, timeout, credentials):
     return named[0][0]
 
 
+def public_product_names(repo, args):
+    if not args.target or args.first_release:
+        return frozenset(), None
+    target = target_value(repo, args.target)
+    match = rc.GITHUB_REPOSITORY.fullmatch(target)
+    if not match or not GITHUB_NAME.fullmatch(match[1]) or not args.ref.startswith("refs/heads/"):
+        return frozenset(), None
+    owner, name = match[1].split("/")
+    names = [name]
+    with tempfile.TemporaryDirectory(prefix="public-names-") as tmp, anonymous_home():
+        clone = Path(tmp)
+        rc.git(clone, "init", "--bare", "-q")
+        try:
+            rc.git(clone, "-c", "http.followRedirects=false", "-c", "core.askPass=false",
+                   "fetch", "-q", "--depth=1", "--no-tags", "--", anonymous_url(target), args.ref, timeout=args.timeout)
+            head = rc.git(clone, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+        except (rc.AuditError, subprocess.TimeoutExpired):
+            return frozenset(), None
+        if args.refresh_from is not None:
+            require(head == args.refresh_from, "target-moved")
+        metadata = head + ":pyproject.toml"
+        with suppress(rc.AuditError, ValueError):
+            entry = rc.git(clone, "ls-tree", head, "--", "pyproject.toml")
+            if (entry.startswith((b"100644 blob ", b"100755 blob "))
+                    and int(rc.git(clone, "cat-file", "-s", metadata)) <= rc.MAX_METADATA_BYTES):
+                project = rc.tomllib.loads(rc.git(clone, "cat-file", "blob", metadata).decode()).get("project")
+                if isinstance(project, dict):
+                    names.append(project.get("name"))
+                    scripts = project.get("scripts")
+                    if isinstance(scripts, dict):
+                        names.extend(key for key, value in scripts.items() if isinstance(value, str))
+    source_owner = (source_name(repo, args.remote) or "").partition("/")[0]
+    protected = {owner.casefold(), source_owner.casefold()}
+    products = frozenset(value.casefold() for value in names
+                         if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value)
+                         and value.casefold() not in protected)
+    return products, [target, args.ref, head]
+
+
 def reference_denylist(denylist, scanner):
     path = Path.home() / ".coldlocker" / "release-denylist.sha256"
     raw = denylist.read_bytes()
@@ -1388,19 +1685,29 @@ def guard_records_root():
     return Path.home() / ".local" / "state" / "coldlocker" / "release-approvals"
 
 
-def write_guard_record(target, head, record, attempt):
+def write_guard_record(target, head, record, attempt, *, previous=None):
     match = GUARD_REMOTE.fullmatch(target)
     if not match:
         return None
     folder = guard_records_root() / match[1].removesuffix(".git").replace("/", "__") / head
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     files = {"receipt.json": (attempt / "receipt.json").read_bytes(), "approval.json": rc.canonical_json(record) + b"\n"}
-    for name, data in files.items():
-        path = folder / name
-        try:
-            write_bytes(path, data)
-        except FileExistsError:
-            require(path.read_bytes() == data, "guard-record-exists")
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name, data in files.items():
+            path = folder / name
+            try:
+                write_bytes(path, data)
+            except FileExistsError:
+                current = path.read_bytes()
+                if current == data:
+                    continue
+                require(name == "approval.json" and previous is not None
+                        and current == rc.canonical_json(previous) + b"\n", "guard-record-exists")
+                write_bytes(path, data, replace=True)
+    finally:
+        os.close(fd)
     return folder
 
 
@@ -1446,8 +1753,18 @@ def owner_allows_public(target):
     return repos.get(match[1].lower(), {}).get("public_push", default)
 
 
+def approved_release_tag_ref(repo, record, receipt):
+    if "release_tag" not in record:
+        return None
+    tag = record["release_tag"]
+    require(type(tag) is str and "first_release_repository_id" not in record
+            and record["expected_public_head"] and "upstream_base" not in receipt, "approval-invalid")
+    return release_tag_ref(repo, tag)
+
+
 def check_approval(record, args, repo, attempt, receipt):
     require(record["schema_version"] == 1 and set(record) <= APPROVAL_KEYS, "approval-invalid")
+    approved_release_tag_ref(repo, record, receipt)
     require(record["receipt_sha256"] == receipt["receipt_sha256"]
             and record.get("source_head") == receipt["source_head"]
             and record.get("source_tree") == receipt["source_tree"], "approval-receipt")
@@ -1522,13 +1839,37 @@ def matches_verification_request(args, receipt):
         "backend": args.verify_backend, "allow_host_fallback": args.allow_host_fallback}
 
 
-def final_gate(args, reports, target, manifest, head, tree, *, contribution=False, verification_flags=(), release_tag_ref=None):
+VISIBILITY_BACKOFF = (2, 4, 8)
+CONFIRM_CREDENTIAL_HINT = "For standalone confirm-public, omit --use-git-credentials."
+
+
+def retry_timeouts(timeout, backoff):
+    started = monotonic()
+    yield timeout
+    for delay in backoff:
+        if monotonic() - started + delay >= timeout:
+            return
+        sleep(delay)
+        remaining = timeout - (monotonic() - started)
+        if remaining <= 0:
+            return
+        yield remaining
+
+
+def final_gate(args, reports, target, manifest, head, tree, *, contribution=False, verification_flags=(), release_tag_ref=None,
+               clone_backoff=()):
     with tempfile.TemporaryDirectory(prefix="final-gate-") as tmp:
         clone = Path(tmp) / "published"
-        try:
-            rc.git(Path(tmp), "clone", "-q", "--no-local", "--branch", args.ref.removeprefix("refs/heads/"), target, str(clone),
-                   timeout=args.timeout, credentials=args.use_git_credentials)
-        except (rc.AuditError, subprocess.SubprocessError):
+        for timeout in retry_timeouts(args.timeout, clone_backoff):
+            if clone.exists():
+                shutil.rmtree(clone)
+            try:
+                rc.git(Path(tmp), "clone", "-q", "--no-local", "--branch", args.ref.removeprefix("refs/heads/"), target, str(clone),
+                       timeout=timeout, credentials=args.use_git_credentials)
+                break
+            except (rc.AuditError, subprocess.SubprocessError):
+                pass
+        else:
             return {"outcome": "INCOMPLETE", "report": None, "error": "published-clone-failed"}
         argv = [str(clone), "--denylist", str(args.denylist), "--reports", str(reports), "--verify",
                 "--timeout", str(args.timeout), "--published-target", target, args.ref, "--manifest", str(manifest),
@@ -1633,12 +1974,15 @@ class GitHub:
     def set_visibility(self, repository_id, value, timeout):
         result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "PATCH", "repositories/%d" % repository_id,
                          "-f", "visibility=" + value, "--jq", ".visibility")
-        require(result.returncode == 0, "github-visibility-failed")
+        if result.returncode:
+            status = re.search(rb"\(HTTP ([0-9]{3})\)", result.stderr)
+            raise rc.AuditError("github-visibility-failed", "HTTP " + status[1].decode() if status else None)
 
     def is_private(self, repository_id, timeout):
         result = self.gh(timeout, "api", "--hostname", "github.com", "--method", "GET", "repositories/%d" % repository_id,
                          "--jq", ".private")
-        return result.returncode == 0 and result.stdout.strip() == b"true"
+        require(result.returncode == 0 and result.stdout.strip() in {b"true", b"false"}, "github-unreadable")
+        return result.stdout.strip() == b"true"
 
     def create_private(self, name, timeout):
         require(self.gh(timeout, "repo", "create", name, "--private").returncode == 0, "github-create-failed")
@@ -1728,7 +2072,63 @@ def published_release(args, repo, run, done):
     head = (contribution_head(repo, receipt) if "upstream_base" in receipt
             else release_commit(matches[0] / "export", receipt, parent)[0])
     require(done.get("published_head", head) == head and done.get("parent", parent) == parent, "receipt-invalid")
+    if "release_tag" in record:
+        require(record["release_head"] == head, "approval-invalid")
+        approved_release_tag_ref(matches[0] / "export", record, receipt)
     return record, matches[0], receipt, head
+
+
+VISIBILITY_INTENT = "visibility-intent.json"
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clear_visibility_intent(run):
+    sync_directory(run)
+    (run / VISIBILITY_INTENT).unlink()
+    sync_directory(run)
+
+
+def recovery_action(repository_id):
+    return ("gh api --hostname github.com --method PATCH repositories/%d -f visibility=private, then check: "
+            "gh api --hostname github.com repositories/%d --jq .private" % (repository_id, repository_id))
+
+
+def visibility_intent_id(run, record, head):
+    path = run / VISIBILITY_INTENT
+    require(not path.is_symlink(), "visibility-intent-invalid")
+    try:
+        intent = read_json(path)
+    except FileNotFoundError:
+        return None
+    repository_id = record.get("first_release_repository_id")
+    require(type(repository_id) is int and repository_id > 0 and type(intent["repository_id"]) is int
+            and intent == {"repository_id": repository_id, "published_head": head}, "visibility-intent-invalid")
+    return repository_id
+
+
+def pending_visibility(args, run, record, head):
+    repository_id = visibility_intent_id(run, record, head)
+    if repository_id is None:
+        return None
+    try:
+        private = GITHUB.is_private(repository_id, args.timeout)
+    except (rc.AuditError, OSError, subprocess.SubprocessError):
+        private = None
+    action = recovery_action(repository_id)
+    if private is True:
+        action = ("Repository %d currently reads private. This run cannot be reused to make it public. "
+                  "Recheck in a minute for a delayed request. If it stays private, recovery is complete. "
+                  "If it becomes public, run: %s" % (repository_id, action))
+    state = "unverified-public" if private is False else "visibility-indeterminate"
+    return {"outcome": "INCOMPLETE", "state": state, "reasons": [state], "run": args.redactor.safe_path(args.run),
+            "repository_id": repository_id, "published_head": head, "next": action}
 
 
 def confirm_public(args):
@@ -1737,7 +2137,11 @@ def confirm_public(args):
     run = run_directory(repo, args.run)
     require((run / "published.json").is_file(), "not-published")
     with run_lock(run):
-        return verify_public(args, repo, run)
+        result = verify_public(args, repo, run)
+        intent = run / VISIBILITY_INTENT
+        if result["outcome"] == "PASS" and intent.exists():
+            clear_visibility_intent(run)
+        return result
 
 
 def require_policy(args, repo):
@@ -1746,37 +2150,82 @@ def require_policy(args, repo):
     require(not args.denylist.is_relative_to(repo), "denylist-inside-source")
 
 
+def release_tag_ref(repo, tag):
+    ref = "refs/tags/" + tag
+    try:
+        rc.git(repo, "check-ref-format", ref)
+    except rc.AuditError:
+        raise rc.AuditError("release-tag-invalid") from None
+    return ref
+
+
+def approve_published_tag(args, repo, run, scanner):
+    record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
+    require(args.refresh_from == record["expected_public_head"]
+            and "upstream_base" not in receipt and "first_release_repository_id" not in record, "release-tag-selection")
+    ref = release_tag_ref(repo, args.release_tag)
+    require(scanner.safe_path(ref) == ref, "published-extra-refs")
+    require(record.get("release_tag", args.release_tag) == args.release_tag, "release-tag-selection")
+    require(receipt_age_ok(receipt), "receipt-expired")
+    denylist = reference_denylist(args.denylist, scanner)
+    require(denylist["sha256"] == record["denylist"]["sha256"], "approval-denylist")
+    validate_export(attempt, args)
+    _, landed = check_approval(record, args, repo, attempt, receipt)
+    require(landed, "target-moved")
+    if "release_tag" not in record:
+        require(public_head(attempt / "export", record["target"], ref, args.timeout, args.use_git_credentials) in (None, head),
+                "release-tag-mismatch")
+        require(rc.sha256(args.denylist.read_bytes()) == denylist["sha256"], "denylist-changed")
+        require(owner_allows_public(record["target"]), "owner-public-push-no")
+        updated = {**record, "release_tag": args.release_tag}
+        (run / "public-verified.json").unlink(missing_ok=True)
+        write_guard_record(record["target"], head, updated, attempt, previous=record)
+        write_json(run / "approval.json", updated, replace=True)
+    return {"outcome": "PASS", "approval": "ready", "run": scanner.safe_path(args.run),
+            "release_head": head, "release_tag": args.release_tag, "receipt_sha256": receipt["receipt_sha256"]}
+
+
 def verify_public(args, repo, run):
     marker = run / "public-verified.json"
     marker.unlink(missing_ok=True)
-    require(not args.use_git_credentials, "git-credentials-selection")
+    if args.use_git_credentials:
+        raise rc.AuditError("git-credentials-selection", CONFIRM_CREDENTIAL_HINT)
     require_policy(args, repo)
     record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
     first_release = "first_release_repository_id" in record
-    release_tag_ref = None
+    tag = record.get("release_tag")
     if args.release_tag is not None:
-        require(first_release, "release-tag-selection")
-        release_tag_ref = "refs/tags/" + args.release_tag
-        try:
-            rc.git(attempt / "export", "check-ref-format", release_tag_ref)
-        except rc.AuditError:
-            raise rc.AuditError("release-tag-invalid") from None
+        require(first_release or args.release_tag == tag, "release-tag-selection")
+        tag = args.release_tag
+    tag_ref = release_tag_ref(attempt / "export", tag) if tag is not None else None
     args.verify = True
     validate_export(attempt, args)
     args.ref = record["ref"]
     target = anonymous_url(record["target"])
     reports = run / "public-gate"
     with anonymous_home():
+        if tag_ref and not first_release:
+            require(public_head(attempt / "export", target, tag_ref, args.timeout, False) == head, "release-tag-mismatch")
         gate = final_gate(args, reports, target, attempt / "manifest.json", head, receipt["export_tree"],
                           contribution="upstream_base" in receipt, verification_flags=gate_verification_flags(receipt),
-                          release_tag_ref=release_tag_ref)
-        if gate["outcome"] == "PASS" and first_release:
-            require(first_release_head(args, attempt / "export", target, head=head, release_tag_ref=release_tag_ref) == head,
-                    "target-moved")
+                          release_tag_ref=tag_ref if first_release else None,
+                          clone_backoff=VISIBILITY_BACKOFF if args.command == "make-public" else ())
+        if gate["outcome"] == "PASS":
+            if first_release:
+                require(first_release_head(args, attempt / "export", target, head=head, release_tag_ref=tag_ref) == head,
+                        "target-moved")
+            elif tag_ref:
+                raw = rc.git(attempt / "export", "ls-remote", "--refs", target, args.ref, tag_ref, timeout=args.timeout)
+                rows = [line.split("\t") for line in raw.decode().splitlines()]
+                require([oid for oid, ref in rows if ref == args.ref] == [head], "target-moved")
+                require([oid for oid, ref in rows if ref == tag_ref] == [head], "release-tag-mismatch")
     result = {"outcome": gate["outcome"], "run": args.redactor.safe_path(args.run), "published_head": head, "public_gate": gate}
     if gate["outcome"] != "PASS":
         return {**result, "reasons": [gate.get("error") or "public-gate-not-pass"]}
     require(gate["report"], "reports-unwritable")
+    if visibility_intent_id(run, record, head) is not None or args.command == "make-public":
+        destination = first_release_destination(record["target"], record["ref"], args.timeout)
+        require(destination["id"] == record["first_release_repository_id"] and destination["visibility"] == "public", "target-moved")
     locator = (reports / gate["report"]).relative_to(run).as_posix()
     write_json(marker, {"published_head": head, "export_tree": receipt["export_tree"],
                         "receipt_sha256": receipt["receipt_sha256"], "report": locator})
@@ -1796,6 +2245,8 @@ def make_public(args):
     with run_lock(run):
         record, attempt, _, head = published_release(args, repo, run, read_json(run / "published.json"))
         require("first_release_repository_id" in record, "first-release-approval-required")
+        if pending := pending_visibility(args, run, record, head):
+            return pending
         ready = run / "ready-to-publish.json"
         require(ready.is_file() and read_json(ready).get("published_head") == head, "not-ready-to-publish")
         name = rc.GITHUB_REPOSITORY.fullmatch(record["target"])[1]
@@ -1811,6 +2262,7 @@ def make_public(args):
         require_first_release_destination(args, record)
         args.use_git_credentials = False
         repository_id = record["first_release_repository_id"]
+        intent = run / VISIBILITY_INTENT
         cancel = {"phase": "flip", "cancelled": False}
 
         def on_signal(signum, frame):
@@ -1820,24 +2272,30 @@ def make_public(args):
 
         signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         previous = {sig: signal.signal(sig, on_signal) for sig in signals}
+        requested = False
         settled = False
         result = {"outcome": "FAIL", "reasons": ["interrupted"]}
         try:
+            replace_file(intent, lambda path: write_json(path, {"repository_id": repository_id, "published_head": head}))
+            sync_directory(run)
+            requested = True
             GITHUB.set_visibility(repository_id, "public", args.timeout)
             settled = True
             cancel["phase"] = "gate"
             if not cancel["cancelled"]:
                 result = verify_public(args, repo, run)
-            if result["outcome"] == "PASS":
-                destination = first_release_destination(record["target"], args.ref, args.timeout)
-                require(destination["id"] == repository_id and destination["visibility"] == "public", "target-moved")
         except BaseException as error:
+            if not requested:
+                intent.unlink(missing_ok=True)
+                with suppress(OSError):
+                    sync_directory(run)
+                raise
             result = {"outcome": "FAIL", "reasons": [str(error) if isinstance(error, rc.AuditError)
                                                      else "interrupted" if isinstance(error, KeyboardInterrupt)
                                                      else "workflow-incomplete"]}
         finally:
             cancel["phase"] = "rollback"
-            if result["outcome"] != "PASS":
+            if requested and result["outcome"] != "PASS":
                 result = {**result, "outcome": "FAIL",
                           **restore_private(name, repository_id, args.timeout, result.get("reasons", []), settled=settled)}
                 try:
@@ -1846,26 +2304,36 @@ def make_public(args):
                     result["reasons"] = [*result.get("reasons", []), "public-verified-marker-stale"]
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+        if result["outcome"] == "PASS" or (result["state"] == "flipped-back"
+                                            and "public-verified-marker-stale" not in result["reasons"]):
+            clear_visibility_intent(run)
         return result
 
 
 def restore_private(name, repository_id, timeout, reasons, *, settled):
-    with suppress(Exception):
-        GITHUB.set_visibility(repository_id, "private", timeout)
-    try:
-        private = GITHUB.is_private(repository_id, timeout)
-    except Exception:
-        private = False
+    for request_timeout in retry_timeouts(timeout, VISIBILITY_BACKOFF):
+        patch_status = "accepted"
+        try:
+            GITHUB.set_visibility(repository_id, "private", request_timeout)
+        except Exception as error:
+            patch_status = (error.detail or str(error)) if isinstance(error, rc.AuditError) else rc.failure_cause(error)
+        try:
+            private = GITHUB.is_private(repository_id, request_timeout)
+        except Exception:
+            private = None
+        if private:
+            break
     if private and settled:
         return {"state": "flipped-back", "flip_back": {"private": True, "repository_id": repository_id}}
-    recover = ("gh api --hostname github.com --method PATCH repositories/%d -f visibility=private, then check: "
-               "gh api --hostname github.com repositories/%d --jq .private" % (repository_id, repository_id))
+    recover = recovery_action(repository_id)
     if private:
         print("ALERT: the request to make repository %d (%s) public did not answer; it reads private now but GitHub may "
               "still apply it. Check again in a minute and, if it is public, run: %s" % (repository_id, name, recover),
               file=sys.stderr)
         return {"state": "flip-back-indeterminate", "flip_back": {"private": True, "repository_id": repository_id},
                 "reasons": [*reasons, "public-request-indeterminate"]}
+    print("Private PATCH: %s. Visibility readback: %s." % (patch_status, "public" if private is False else "unreadable"),
+          file=sys.stderr)
     print("ALERT: flip-back to private FAILED; repository %d (%s) may still be public. Run now: %s"
           % (repository_id, name, recover), file=sys.stderr)
     return {"state": "flip-back-failed", "flip_back": {"private": False}, "reasons": [*reasons, "flip-back-failed"]}
@@ -1905,6 +2373,8 @@ def status(args):
     if (run / "published.json").is_file():
         record, attempt, receipt, head = published_release(args, repo, run, read_json(run / "published.json"))
         require(not args.first_release or "first_release_repository_id" in record, "first-release-approval-required")
+        if pending := pending_visibility(args, run, record, head):
+            return pending
         verified = run / "public-verified.json"
         if verified.is_file() and read_json(verified).get("published_head") == head:
             return state("public-verified", command("confirm-public"), published_head=head)
@@ -1963,6 +2433,94 @@ def status(args):
                  source_head=receipt["source_head"], export_tree=receipt["export_tree"],
                  receipt_sha256=receipt["receipt_sha256"],
                  then=show_command(command("publish", *target_flags(record["target"], record["ref"]))))
+
+
+def receipt_references(directory, names):
+    records = [directory / name for name in names]
+    require(not any(record.is_symlink() for record in records), "run-symlink")
+    return {read_json(record)["receipt_sha256"] for record in records if record.exists()}
+
+
+def export_attempt_size(attempt):
+    def raise_error(error):
+        raise error
+
+    return sum((Path(root) / name).lstat().st_size
+               for root, dirs, files in os.walk(attempt, onerror=raise_error)
+               for name in [*dirs, *files])
+
+
+def prune_export_budget(current):
+    try:
+        prune_export_budget_locked(current)
+    except (OSError, rc.AuditError, ValueError, KeyError, TypeError, RecursionError):
+        with suppress(OSError):
+            print("retention: export pruning deferred because run state is busy or unreadable", file=sys.stderr)
+
+
+def prune_export_budget_locked(current):
+    root = runs_root()
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with ExitStack() as locks:
+            attempts = []
+            latest = {}
+            pointers = {}
+            protected = {current}
+            bound = set()
+            for source in root.iterdir():
+                if source.is_symlink() or not source.is_dir():
+                    continue
+                for run in source.iterdir():
+                    if run.is_symlink() or not run.is_dir() or not re.fullmatch(RUN_ID, run.name):
+                        continue
+                    directory = run / "attempts"
+                    require(not directory.is_symlink(), "run-symlink")
+                    if not directory.is_dir():
+                        continue
+                    locks.enter_context(run_lock(run))
+                    references = receipt_references(run, ("approval.json", "published.json", "public-verified.json"))
+                    bound.update(references)
+                    pointer = run / "export.json"
+                    require(not pointer.is_symlink(), "run-symlink")
+                    if pointer.is_file():
+                        attempt = export_attempt(run)
+                        pointers[attempt] = pointer
+                        target = read_json(pointer).get("target_key", source.name)
+                        row = (pointer.stat().st_mtime_ns, attempt)
+                        if target not in latest or row > latest[target]:
+                            latest[target] = row
+                        if references or run == current.parent.parent:
+                            protected.add(attempt)
+                    for attempt in directory.glob("export-*"):
+                        if not attempt.is_symlink() and attempt.is_dir():
+                            receipt = attempt / "receipt.json"
+                            require(not receipt.is_symlink(), "run-symlink")
+                            digest = read_json(receipt)["receipt_sha256"] if receipt.exists() else None
+                            attempts.append((attempt.stat().st_mtime_ns, attempt, export_attempt_size(attempt), digest))
+            guard = guard_records_root()
+            for folder in guard.glob("*/*"):
+                if not folder.parent.is_symlink() and not folder.is_symlink() and folder.is_dir():
+                    bound.update(receipt_references(folder, ("approval.json", "receipt.json")))
+            protected.update(attempt for _, attempt in latest.values())
+            count = len(attempts)
+            size = sum(size for _, _, size, _ in attempts)
+            for _, attempt, attempt_size, digest in sorted(attempts):
+                if count <= EXPORT_ATTEMPT_LIMIT and size <= EXPORT_ATTEMPT_BYTES:
+                    break
+                if attempt in protected or digest in bound:
+                    continue
+                if attempt in pointers:
+                    pointers[attempt].unlink()
+                shutil.rmtree(attempt)
+                count -= 1
+                size -= attempt_size
+            if count > EXPORT_ATTEMPT_LIMIT or size > EXPORT_ATTEMPT_BYTES:
+                print(f"retention: protected export evidence exceeds the retention budget "
+                      f"({count}/{EXPORT_ATTEMPT_LIMIT} attempts, {size}/{EXPORT_ATTEMPT_BYTES} bytes)", file=sys.stderr)
+    finally:
+        os.close(fd)
 
 
 def prune(args):
@@ -2278,11 +2836,12 @@ def release(args):
             result = stage("approve")
         if result["outcome"] != "PASS":
             return result
+    record = read_json(run / "approval.json")
     if args.first_release:
-        record = read_json(run / "approval.json")
         require("first_release_repository_id" in record, "first-release-approval-required")
+    require(args.release_tag is None or args.release_tag == record.get("release_tag"), "release-tag-selection")
     if not (run / "published.json").is_file():
-        if read_json(run / "approval.json")["source_head"] != head:
+        if record["source_head"] != head:
             return {"outcome": "INCOMPLETE", "run": run_label, "reasons": ["source-changed"],
                     "next": "the source changed after approve; rerun this release command with a new --run"}
         result = stage("publish")
@@ -2303,17 +2862,24 @@ def release(args):
     result = {"outcome": "PASS", "run": run_label, "published_head": published,
               "source_head": receipt["source_head"], "export_tree": receipt["export_tree"]}
     scanner = rc.Scanner(rc.load_terms(args.denylist), args.private_repo, derived_terms=args.redactor.derived_terms)
-    result = finish_release(gate_args, run, record, attempt, receipt, result, scanner)
+    with run_lock(run):
+        result = finish_release(gate_args, run, record, attempt, receipt, result, scanner)
     print("release: final-gate " + result["outcome"], file=sys.stderr)
     return result
 
 
 def status_text(result):
     if result["outcome"] != "PASS":
-        return result["outcome"] + ": " + ", ".join(result["reasons"])
+        text = result["outcome"] + ": " + ", ".join(result["reasons"])
+        return text + ("\nnext: " + result["next"] if "next" in result else "")
     lines = [result["state"] + (" " + result["published_head"] if "published_head" in result else "")]
     lines += ["reason: " + reason for reason in result.get("reasons", [])]
-    return "\n".join([*lines, "next: " + result["next"], *(["then: " + result["then"]] if "then" in result else [])])
+    lines.append("next: " + result["next"])
+    if "then" in result:
+        lines.append("then: " + result["then"])
+        if result["state"] == "ready-to-publish":
+            lines.append(CONFIRM_CREDENTIAL_HINT)
+    return "\n".join(lines)
 
 
 def workflow(args, *, discover=True):
@@ -2335,7 +2901,9 @@ def workflow(args, *, discover=True):
     else:
         require(args.command == "preflight" or args.run, "run-required")
         run.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with run_lock(run):
+    with ExitStack() as cleanup, run_lock(run):
+        if args.command == "approve" and args.release_tag is not None and (run / "published.json").is_file():
+            return approve_published_tag(args, repo, run, scanner)
         if args.command in {"preflight", "sanitize"}:
             if (run / "triage.json").is_file():
                 manifest = effective_manifest(repo, run, manifest)
@@ -2421,6 +2989,8 @@ def workflow(args, *, discover=True):
             require(not attempts.is_symlink(), "run-symlink")
             attempts.mkdir(exist_ok=True)
             attempt = Path(tempfile.mkdtemp(prefix=args.command + "-", dir=attempts))
+            if args.command == "export":
+                cleanup.callback(prune_export_budget, attempt)
             write_json(attempt / "manifest.json", manifest)
             rc.copy_tree(root, attempt / "export", manifest, scanner, allowlist=paths)
             validate_paths(attempt / "export", paths, manifest)
@@ -2438,7 +3008,10 @@ def workflow(args, *, discover=True):
                 require(parents == [args.upstream_base], "upstream-base-mismatch")
                 source["upstream_base"] = args.upstream_base
             before = rc.inventory_digest(attempt / "export")
-            terms = rc.export_terms(terms, repo)
+            public_names, destination = public_product_names(repo, args)
+            terms = rc.export_terms(terms, repo, public_names)
+            if any(term.casefold() in public_names for term in derived_terms):
+                source["public_name_destination"] = destination
             report = rc.audit(attempt / "export", terms, manifest, args.private_repo, True, attempt, args.timeout,
                               tool_exclusions=(repo, run), source=repo, allowlist=paths,
                               verify_backend=args.verify_backend, host_fallback=args.allow_host_fallback)
@@ -2481,7 +3054,7 @@ def workflow(args, *, discover=True):
                         detail=", ".join(f"{scan['name']}: {scan['outcome']}" for scan in results))
                 appsec_results = [result for result in results if result["name"] in appsec]
                 if not appsec_results:
-                    coverage["application security"].update(status="unconfigured", detail="Select Bandit or Opengrep")
+                    coverage["application security"].update(status="unconfigured", detail="Select Bandit, Opengrep or ShellCheck")
                 else:
                     statuses = {r["name"]: "incomplete" if r["outcome"] == "INCOMPLETE" else r["coverage"] for r in appsec_results}
                     status = next(value for value in ("incomplete", "checked", "not supported") if value in statuses.values())
@@ -2516,7 +3089,11 @@ def workflow(args, *, discover=True):
             if args.command == "export":
                 pointer = run / "export.json"
                 pending = attempt / "export-pointer.json"
-                write_json(pending, {"attempt": attempt.name})
+                record = {"attempt": attempt.name}
+                if args.target:
+                    target = target_value(repo, args.target)
+                    record["target_key"] = rc.sha256(os.fsencode(repository_key(repo, target)))
+                write_json(pending, record)
                 pending.replace(pointer)
             hint = rc.fingerprint_upgrade_hint([report])
             if hint:
@@ -2555,6 +3132,9 @@ def workflow(args, *, discover=True):
             require(args.target is not None, "approval-target-required")
             require(not (run / "approval.json").exists(), "approval-exists")
             require(args.ref.startswith("refs/heads/") and rc.git(repo, "check-ref-format", args.ref) == b"", "ref-invalid")
+            if args.release_tag is not None:
+                require(scanner.safe_path(release_tag_ref(repo, args.release_tag)) == "refs/tags/" + args.release_tag,
+                        "published-extra-refs")
             target = target_value(repo, args.target)
             refuse_source_target(repo, run, target)
             require(GUARD_REMOTE.fullmatch(target) or "github.com" not in target.lower(), "target-invalid")
@@ -2597,6 +3177,8 @@ def workflow(args, *, discover=True):
             if args.refresh_from is not None:
                 require(not contribution, "refresh-contribution")
                 require(args.refresh_from == expected, "target-moved")
+            if "public_name_destination" in receipt:
+                require(receipt["public_name_destination"] == [target, args.ref, expected], "approval-target")
             head = stage_release(repo, attempt, run, receipt, target, args.ref, expected, args.timeout, args.use_git_credentials)
             gate = staged_gate(run / "release.git", target, args.ref, head, expected, args,
                                rc.Scanner(terms, args.private_repo, manifest["approvals"]),
@@ -2609,6 +3191,7 @@ def workflow(args, *, discover=True):
                       "expected_public_head": expected, "release_head": head, "denylist": denylist,
                       "recipe": recipe_of(manifest),
                       "allowlist": paths, "allowlist_diff": difference(paths, approved_baseline(repo, run)),
+                      **({"release_tag": args.release_tag} if args.release_tag is not None else {}),
                       **({"changes_sha256": attempt_changes(attempt)} if changes is not None else {}),
                       **({"first_release_repository_id": destination["id"]} if destination is not None else {}),
                       **({"target_visibility": visibility} if visibility else {})}
@@ -2630,6 +3213,13 @@ def workflow(args, *, discover=True):
                                     "export_head": receipt["export_head"]} for item in binding],
                       "allowlist_diff": {k: [scanner.safe_path(p) for p in v] for k, v in record["allowlist_diff"].items()},
                       **push_instructions(run, record, scanner)}
+            if "release_tag" in record:
+                tag_ref = "refs/tags/" + record["release_tag"]
+                push_run = run if "push" in result else Path("PRIVATE_RUN_DIRECTORY")
+                result["tag_push"] = shlex.join([
+                    "git", "-C", str(push_run / "release.git"), "push",
+                    "--force-with-lease=" + tag_ref + ":", "public", head + ":" + tag_ref,
+                ])
             if destination is not None:
                 result["state"] = "approved"
             require(owner_allows_public(target), "owner-public-push-no")
@@ -2706,6 +3296,8 @@ def finish_release(args, run, record, attempt, receipt, result, scanner):
     contribution = "upstream_base" in receipt
     ready = run / "ready-to-publish.json"
     if first_release:
+        if pending := pending_visibility(args, run, record, head):
+            return pending
         ready.unlink(missing_ok=True)
     gate = final_gate(args, run / "final-gate", target, attempt / "manifest.json", head, receipt["export_tree"],
                       contribution=contribution, verification_flags=gate_verification_flags(receipt))
@@ -2722,7 +3314,7 @@ def finish_release(args, run, record, attempt, receipt, result, scanner):
     result = gated(result, gate, target, scanner, contribution=contribution, refresh=args.refresh_from is not None)
     if result.get("state") == "ready-to-publish":
         result["next"] = ("from your own terminal, run coldrelease make-public on this run; "
-                          "it flips visibility, runs confirm-public and flips back on failure")
+                          "it flips visibility, verifies anonymously and flips back on failure. " + CONFIRM_CREDENTIAL_HINT)
     return result
 
 
@@ -2818,7 +3410,8 @@ def run_command(args):
         require(args.create is None or (args.command == "release" and args.first_release), "create-not-supported")
         require(not args.first_release or (args.command in {"approve", "release", "status"} and args.refresh_from is None),
                 "first-release-selection")
-        require(args.release_tag is None or args.command == "confirm-public", "release-tag-selection")
+        require(args.release_tag is None or args.command == "confirm-public"
+                or (args.command in {"approve", "release"} and args.refresh_from is not None), "release-tag-selection")
         require(args.keep is None or args.command == "prune", "keep-selection")
         require(args.command != "ship" or args.verify, "verification-not-authorized")
         require(args.verify_backend == "host" or args.command in {"check", "export", "release"}, "verify-backend-selection")
@@ -2837,7 +3430,7 @@ def run_command(args):
         return handler(args) if handler else workflow(args)
     except (rc.AuditError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, rc.AuditError) else "workflow-incomplete"
-        refused = reason in {"target-moved", "published-extra-refs", "first-release-target-not-empty", "first-release-exposed",
+        refused = reason in {"target-moved", "published-extra-refs", "release-tag-mismatch", "first-release-target-not-empty", "first-release-exposed",
                              "agent-session", "owner-tty-required", "owner-confirmation-mismatch", "owner-public-push-no"}
         result = {"outcome": "FAIL" if refused else "INCOMPLETE",
                   "ready": False, "reasons": [reason], **getattr(args, "preflight_discovery", {})}
@@ -2875,7 +3468,7 @@ def main(argv=None):
     parser.add_argument("--first-release", action="store_true",
                         help="release, approve or status: guide the first release to an empty private GitHub repository")
     parser.add_argument("--release-tag", metavar="TAG",
-                        help="confirm-public only: require this lightweight tag at the approved first-release head")
+                        help="approve or release with --refresh-from: bind this lightweight tag; confirm-public: require it at the approved head")
     parser.add_argument("--refresh-from", metavar="SHA",
                         help="release or approve: require this exact existing destination commit as the refresh parent")
     parser.add_argument("--create", metavar="OWNER/NAME",
@@ -2885,7 +3478,7 @@ def main(argv=None):
                         help="remote source branch, tag or commit to pin for this run (default: remote HEAD on a new run)")
     parser.add_argument("--ref", default="refs/heads/main", help="destination ref (default: refs/heads/main)")
     parser.add_argument("--use-git-credentials", action="store_true",
-                        help="approve, publish, ship and release only (status repeats it): let target reads ask the credential helpers in your global git config; "
+                        help="allow credential helpers for private target reads, including the make-public precheck; omit for confirm-public; "
                              "with a remote source, preflight and release use them to read-only clone it")
     parser.add_argument("--keep", type=non_negative_count,
                         help="prune only: keep this many newest unbound attempts; the approved, published and current export attempts always stay")
@@ -2921,6 +3514,8 @@ def print_result(args, result):
     if result.get("next"):
         print("Next, run this yourself: " + result["next"] if result["next"].startswith("gh ") else "Next: " + result["next"],
               file=sys.stderr)
+    if result.get("tag_push"):
+        print(result["tag_push"], file=sys.stderr)
     if result.get("then"):
         print("Then: " + result["then"], file=sys.stderr)
     rc.print_cli_json(result, args.json)

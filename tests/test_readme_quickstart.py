@@ -30,31 +30,59 @@ class ReadmeQuickstartTests(unittest.TestCase):
             self.assertIn(package, install)
 
     def test_demo_blocks_run_verbatim_and_publish_one_commit(self):
-        demo, steps = self.quickstart_blocks()[2:4]
+        readme = (ROOT / "README.md").read_text()
+        demo_section = readme.split("### Try the release workflow on a demo\n", 1)[1].split("\n### ", 1)[0]
+        demo = "".join(re.findall(r"```sh\n(.*?)```", demo_section, re.S))
+        self.assertTrue(demo)
         with tempfile.TemporaryDirectory() as tempdir:
-            home = Path(tempdir)
-            self.root = home
+            self.root = Path(tempdir)
+            home = self.root / "home"
+            home.mkdir()
+            (home / ".profile").write_text("existing profile\n")
+            (home / ".coldlocker").mkdir()
+            before = sorted(home.rglob("*"))
+            scratch = self.root / "scratch"
+            scratch.mkdir()
             self.enterContext(flows.WorkflowTests.fake_scanners(self))
-            tools = home / "bin"
+            tools = self.root / "bin"
             tools.mkdir()
             shim = tools / "coldrelease"
             shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{rc.__file__}" "$@"\n')
             shim.chmod(0o755)
-            clone = home / "clone"
+            clone = self.root / "clone"
             clone.mkdir()
             shutil.copyfile(ROOT / "LICENSE", clone / "LICENSE")
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("GIT_", "XDG_", "RELEASE_CHECK_", "COLDRELEASE_"))}
-            env.update(HOME=str(home), PATH=str(tools) + os.pathsep + os.environ["PATH"])
-            result = subprocess.run(["bash", "-e", "-c", demo + steps], cwd=clone, env=env,
+            env.update(HOME=str(home), TMPDIR=str(scratch), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(["sh", "-c", demo], cwd=clone, env=env,
                                     capture_output=True, text=True, timeout=900)
+            self.assertFalse((home / ".coldlocker" / "release-denylist.sha256").exists(),
+                             "README demo wrote the caller's default release policy")
+            self.assertEqual(sorted(home.rglob("*")), before)
+            self.assertEqual((home / ".profile").read_text(), "existing profile\n")
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             outcomes = [json.loads(line)["outcome"] for line in result.stdout.splitlines() if line.startswith("{")]
             self.assertEqual(outcomes, ["PASS"] * 5)
-            published = subprocess.run(["git", "--git-dir", str(home / "coldrelease-demo-public.git"),
+            demo_dirs = list(scratch.iterdir())
+            self.assertEqual(len(demo_dirs), 1)
+            demo_dir = demo_dirs[0]
+            self.assertEqual(demo_dir.stat().st_mode & 0o777, 0o700)
+            published = subprocess.run(["git", "--git-dir", str(demo_dir / "public.git"),
                                         "rev-list", "--count", "main"], capture_output=True, text=True, env=env)
             self.assertEqual(published.stdout.strip(), "1")
-            self.assertEqual(len(list((home / ".local/state/coldrelease/runs").glob("*/demo/published.json"))), 1)
+            runs = demo_dir / "home/.local/state/coldrelease/runs"
+            self.assertEqual(len(list(runs.glob("*/demo/published.json"))), 1)
+
+            (tools / "cp").write_text("#!/bin/sh\nexit 43\n")
+            (tools / "cp").chmod(0o755)
+            result = subprocess.run(["sh", "-c", demo], cwd=clone, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 43, result.stderr[-2000:])
+            self.assertEqual(result.stdout, "")
+            failed_demo, = set(scratch.iterdir()) - {demo_dir}
+            self.assertFalse((failed_demo / "public.git").exists())
+            self.assertFalse((failed_demo / "source" / ".git").exists())
 
 
 if __name__ == "__main__":

@@ -26,8 +26,8 @@ class ConfirmPublicTests(unittest.TestCase):
             code = rc.main(argv)
         return code, json.loads(out.getvalue()), err.getvalue()
 
-    def confirm(self, *extra):
-        return self.main(["confirm-public", str(self.flow.repo), "--run", "first",
+    def confirm(self, *extra, run="first"):
+        return self.main(["confirm-public", str(self.flow.repo), "--run", run,
                           "--denylist", str(self.flow.testbed.denylist), *extra])
 
     def status(self):
@@ -102,6 +102,85 @@ class ConfirmPublicTests(unittest.TestCase):
         self.assertEqual((code, result["outcome"], result["reasons"]),
                          (2, "INCOMPLETE", ["release-tag-selection"]), err)
         self.assertFalse(self.marker.exists())
+
+    def test_approved_refresh_tag_must_point_to_the_release_head(self):
+        self.publish_and_flip()
+        parent = self.remote_head()
+        rc.git(self.bare, "tag", "v0.2.0", parent)
+        attempt = self.flow.export(run="refresh")
+        refresh = workflow.run_directory(self.flow.repo, "refresh")
+        flags = self.flow.target_flags(self.http.target)
+        refresh_flags = (*flags, "--refresh-from", parent, "--release-tag")
+        self.flow.assert_status(self.flow.cli("release", *refresh_flags, "v0.4.0", run="refresh"),
+                                "INCOMPLETE", "release-not-pushed")
+        record = workflow.read_json(refresh / "approval.json")
+        head = record["release_head"]
+        receipt = workflow.read_json(attempt / "receipt.json")
+        self.assertEqual((record["release_tag"], record["receipt_sha256"]),
+                         ("v0.4.0", receipt["receipt_sha256"]))
+        self.flow.assert_status(self.flow.cli("release", *refresh_flags, "v0.4.1", run="refresh"),
+                                "INCOMPLETE", "release-tag-selection")
+        self.flow.push(run=refresh)
+        self.flow.assert_status(self.flow.cli("publish", *flags, run="refresh"), "PASS")
+
+        for tag_head in (None, parent):
+            with self.subTest(tag_head=tag_head):
+                if tag_head is not None:
+                    rc.git(self.bare, "tag", "v0.4.0", tag_head)
+                code, result, err = self.confirm(run="refresh")
+                self.assertEqual((code, result.get("reasons")), (1, ["release-tag-mismatch"]), err)
+                self.assertFalse((refresh / "public-verified.json").exists())
+
+        rc.git(self.bare, "tag", "-f", "v0.4.0", head)
+        code, result, err = self.confirm("--release-tag", "v0.4.0", run="refresh")
+        self.assertEqual((code, result.get("state")), (0, "public-verified"), err)
+        marker = workflow.read_json(refresh / "public-verified.json")
+        report = workflow.read_json(refresh / marker["report"])
+        self.assertEqual(report["published_target"]["tags"], ["refs/tags/v0.2.0", "refs/tags/v0.4.0"])
+        self.assertEqual((marker["published_head"], marker["export_tree"]),
+                         (head, receipt["export_tree"]))
+
+    def test_already_published_refresh_can_approve_a_tag_without_changing_its_receipt(self):
+        self.publish_and_flip()
+        parent = self.remote_head()
+        rc.git(self.bare, "tag", "v0.3.1", parent)
+        attempt = self.flow.export(run="refresh")
+        refresh = workflow.run_directory(self.flow.repo, "refresh")
+        flags = self.flow.target_flags(self.http.target)
+        approval = refresh / "approval.json"
+        self.flow.assert_status(
+            self.flow.cli("approve", *flags, "--refresh-from", parent, run="refresh"), "PASS")
+        original = workflow.read_json(approval)
+        self.flow.push(run=refresh)
+        self.flow.assert_status(self.flow.cli("publish", *flags, run="refresh"), "PASS")
+        self.assertEqual(self.confirm(run="refresh")[0], 0)
+        receipt = (attempt / "receipt.json").read_bytes()
+        published = (refresh / "published.json").read_bytes()
+        target = "https://github.com/example/project.git"
+        head = self.remote_head()
+        guard = workflow.write_guard_record(target, head, original, attempt)
+        tag_flags = (*flags, "--refresh-from", parent, "--release-tag")
+
+        def write_guard(_target, *args, **kwargs):
+            return write_record(target, *args, **kwargs)
+
+        write_record = workflow.write_guard_record
+        with patch.object(workflow, "write_guard_record", side_effect=write_guard):
+            for _ in range(2):
+                self.flow.assert_status(self.flow.cli("approve", *tag_flags, "v0.3.2", run="refresh"), "PASS")
+            self.flow.assert_status(self.flow.cli("approve", *tag_flags, "v0.3.3", run="refresh"),
+                                    "INCOMPLETE", "release-tag-selection")
+
+        self.assertEqual(workflow.read_json(approval), {**original, "release_tag": "v0.3.2"})
+        self.assertEqual((guard / "approval.json").read_bytes(), approval.read_bytes())
+        self.assertEqual((guard / "receipt.json").read_bytes(), receipt)
+        self.assertEqual((refresh / "published.json").read_bytes(), published)
+        self.assertFalse((refresh / "public-verified.json").exists())
+        rc.git(self.bare, "tag", "v0.3.2", head)
+        code, result, err = self.confirm("--release-tag", "v0.3.3", run="refresh")
+        self.assertEqual((code, result.get("reasons")), (2, ["release-tag-selection"]), err)
+        code, result, err = self.confirm(run="refresh")
+        self.assertEqual((code, result.get("state"), result.get("published_head")), (0, "public-verified", head), err)
 
     def test_target_moved_between_the_gate_and_the_flip_fails_published_receipt_mismatch(self):
         self.publish_and_flip()

@@ -25,7 +25,9 @@ class CheckTimeoutTests(unittest.TestCase):
         self.root = self.testbed.root
 
     def set_check(self, seconds=5, **fields):
-        argv = ["python", "-c", f"import time;time.sleep({seconds})"]
+        argv = ["python", "-c",
+                f"import time, unittest\nclass SlowTest(unittest.TestCase):\n"
+                f" def test_wait(self): time.sleep({seconds})\nunittest.main()"]
         manifest = {**self.testbed.manifest, "checks": [{"role": "tests", "argv": argv, **fields}]}
         (self.repo / "release-check.json").write_text(json.dumps(manifest))
         self.testbed.commit("Set the tests check")

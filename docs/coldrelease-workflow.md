@@ -106,13 +106,14 @@ Source-local URL rewrite rules do not redirect literal approved targets.
    export with `denylist-not-reference`.
 
    `plan` lists the required scanners for the candidate. Every candidate needs
-   Gitleaks and TruffleHog. Python source adds Bandit, other source adds
-   Opengrep, and dependency manifests or lockfiles add OSV-Scanner. Add extra
-   scans with `--scanner` on `plan` or `release`.
+   Gitleaks and TruffleHog. Python source adds Bandit, shell scripts (`.sh`,
+   `.bash`) add ShellCheck, other source adds Opengrep, and dependency manifests
+   or lockfiles add OSV-Scanner. Add extra scans with `--scanner` on `plan` or
+   `release`.
    Install the required binaries separately: gitleaks 8.19.0 or later, trufflehog
    3.97.5 or later, osv-scanner 2.5.1 or later, bandit 1.8.0 or later (with
-   `pipx install bandit`, so it runs without your user site-packages), and Opengrep
-   1.33.1 or later. For explicit `--scanner` selections, `plan` reads the scanner's `--help` and returns INCOMPLETE
+   `pipx install bandit`, so it runs without your user site-packages), Opengrep
+   1.33.1 or later, and ShellCheck 0.8.0 or later. For explicit `--scanner` selections, `plan` reads the scanner's `--help` and returns INCOMPLETE
    `scanner-unsupported` when it lacks a flag the adapter passes; `detail` names
    the missing flags, for example `trufflehog lacks --no-ignore-tag` on
    trufflehog 3.97.4 and earlier. A missing binary makes the export INCOMPLETE.
@@ -163,7 +164,8 @@ Source-local URL rewrite rules do not redirect literal approved targets.
 
    `--verify` authorizes the manifest commands. Review them first. A fresh HOME and
    virtual environment do not sandbox hostile code. Each attempt has a new private
-   directory under `attempts/`. Previous failed attempts remain available. Check
+   directory under `attempts/`. Previous exports are subject to the
+   [retention budget](#remove-old-attempts). Check
    audits the exact planned snapshot rather than unrelated private source history.
    Export repeats verification, creates a single generic-identity commit, and
    writes the engine's receipt. `export.json` points to that attempt. Both export
@@ -220,7 +222,7 @@ Source-local URL rewrite rules do not redirect literal approved targets.
    severity and confidence. Export prints the rule IDs. Bandit ignores
    `# nosec` comments and `.bandit` files in the export. A parse error produces
    INCOMPLETE `scanner-error`. The report records `unconfigured` when the plan
-   omits both application security scanners and `not supported` when they scan
+   omits all application security scanners and `not supported` when they scan
    no supported files.
 
    Opengrep checks JavaScript and TypeScript for calls to `eval` with dynamic
@@ -230,6 +232,15 @@ Source-local URL rewrite rules do not redirect literal approved targets.
    and inline suppressions. ERROR findings block approval until fixed or
    reviewed as exact false positives. A detected language outside the pinned
    ruleset, skipped source, or scanner error returns INCOMPLETE.
+
+   ShellCheck checks tracked `.sh` and `.bash` scripts with `--norc` and
+   `--format=json1`, ignoring candidate `.shellcheckrc` files and neutralizing
+   inline `# shellcheck disable=...` suppression directives (while preserving
+   `shell=` dialect directives and exact line numbers). `error` and `warning`
+   findings block approval until fixed or reviewed as exact false positives via
+   `coldrelease review`; `info` and `style` findings are recorded in
+   `scanners.json` without blocking. A missing binary, old version, invalid
+   report, or scanner error returns INCOMPLETE.
 
    Versions, executable digests, export commit/tree,
    outcomes, and output digests are retained. Every FAIL or INCOMPLETE entry in
@@ -263,11 +274,17 @@ ColdVerify evidence can read it without knowing the receipt.
   is `export_tree`. `repo.name` is the source's GitHub `owner/repo` (the remote
   source, or the checkout's `origin`). Without a GitHub repository identifier no record is
   written, because the shared schema requires one.
-- `steps` are the quickstart and check commands that ran, in order. Exit 0 is
-  `pass`, anything else is `fail` with `exit N` as the excerpt. A timeout (exit
-  124) makes the record `incomplete`; any other failure makes it `fail`. It is
-  `pass` only when verification passed, and `incomplete` when no command ran
-  or a post-install check (installed project, dependency licences) blocked.
+- `steps` are the quickstart and check commands that ran, in order. A
+  nonzero exit marks the step `fail` with `exit N` as the excerpt. A timeout
+  (exit 124) makes the record `incomplete`. Other nonzero exits make it `fail`.
+  A test step that exits 0 passes only with a positive count in its runner summary.
+  Coldrelease recognizes unittest, pytest, and Node.js TAP and spec summaries.
+  A zero count fails with `0 tests`. If a test command exits 0 without a
+  recognized count, its step in `report.json`
+  is `incomplete` with the reason `count unavailable`. The shared evidence
+  records the step as `skip` and the run as `incomplete` with that same reason.
+  The run is `pass` only when verification passed. It is `incomplete` when
+  no command ran or a post-install check blocked verification.
   `duration_ms` measures elapsed time for each command invocation, including
   VM transport on Coldbox. Run-level `time` fields are `null`.
 - `environment` records the guest ID and OS observed during Coldbox
@@ -282,7 +299,13 @@ gate, and a `pass` record says nothing about secrets, privacy or licences.
 
 ## Remove old attempts
 
-Every `check` and `export` keeps a full export copy under the run's `attempts/`.
+Each `check` and `export` writes a full export copy under the run's `attempts/`.
+After an export, Coldrelease prunes the oldest unbound export attempts across
+the state directory to fit 64 attempts and 1 GiB of logical size. It keeps
+receipt-bound evidence and the latest export for each destination. Exports
+without destination metadata use their source repository as the group.
+If protected exports alone exceed either limit, Coldrelease keeps them and
+prints the count and size to stderr. Busy or unreadable run state defers pruning.
 
 ```sh
 coldrelease prune /path/to/source --run release-id --keep 1
@@ -556,7 +579,10 @@ If the graph fails either check, the command stops before it issues a push comma
 It checks the owner's switch again just before writing. It writes `approval.json` in the run with `receipt_sha256`, `source_head`,
 `source_tree`, `scanners`, `target`, `ref`, `expected_public_head`,
 `release_head`, `allowlist` and its diff, `recipe` and the denylist it used
-(`path`, `sha256`, `terms`, `patterns`). For a GitHub target it also writes the
+(`path`, `sha256`, `terms`, `patterns`). A requested refresh tag adds the
+optional `release_tag` string, such as `"v0.4.0"`. The bare tag name is bound to
+`release_head` and to the export tree in the PASS receipt named by
+`receipt_sha256`. For a GitHub target it also writes the
 same record and an exact copy of the receipt to
 `~/.local/state/coldlocker/release-approvals/OWNER__REPO/RELEASE_SHA/`, which is
 where the guard reads them. On stderr it prints the run, target, ref, export
@@ -736,17 +762,19 @@ coldrelease release /path/to/source --run release-id --denylist /private/terms.j
    ref, and verification options. When the CLI reports `ready-to-publish` with a passing
    `visibility_checkpoint`, check the printed head and tree.
 4. From your own terminal, run `coldrelease make-public` with the same run,
-   policy and `--use-git-credentials`. It refuses agent sessions and
+   policy and `--use-git-credentials` for the private target check. Omit this
+   flag when running `confirm-public` separately. `make-public` refuses agent sessions and
    non-interactive input, and asks you to type the repository identifier back. It
    then checks again that the repository ID, head and refs still match
    `ready-to-publish` (FAIL `target-moved` otherwise, the repository stays
    private), makes the repository public through the GitHub API by its
-   repository ID and runs
+   repository ID and retries a failed anonymous clone after 2, 4 and 8 seconds
+   within the clone timeout. It runs the same checks as
    [`confirm-public`](#confirm-the-public-release). The CLI reports
    `public-verified` after an anonymous reader sees the exact approved head and
    tree and the repository identifier still resolves to the approved ID. If
    `confirm-public` does not pass, or the command is interrupted, it makes the
-   repository private again by ID, reads it back and reports FAIL with
+   repository private again by ID, retries if the readback does not confirm private, and reports FAIL with
    `flip_back`. It checks the policy and the export before any visibility
    change. If that flip back
    fails, it prints an ALERT with the `gh api` commands that make the
@@ -788,6 +816,13 @@ starting the run.
 coldrelease release /path/to/source --run refresh-id --denylist /private/terms.json --verify --target "$DESTINATION" --ref refs/heads/main --scanner gitleaks --scanner trufflehog --refresh-from "$REVIEWED_HEAD"
 ```
 
+When running `check` or `export` separately, pass the same `--target` and
+`--ref` to recognize product names already published on GitHub. Coldrelease
+reads the branch anonymously and checks the repo name and the distribution
+and console script names in its root `pyproject.toml`. An export that uses
+this evidence binds approval to that destination commit. Operator denylist
+entries still apply.
+
 A missing or changed destination branch returns `target-moved`. The staged
 commit uses the verified export tree and has the reviewed head as its sole
 parent. A public push leases that head and a private push is a plain
@@ -798,6 +833,18 @@ policy to record `source_head`, `release_head`, `export_tree` and
 rerun the same release command to gate the destination's exact commit and
 history. For a public destination, run `coldrelease confirm-public` on the same
 run to verify access without credentials.
+
+For a versioned refresh, add `--release-tag TAG` to `release` or `approve`
+alongside `--refresh-from`. If the branch push has already been recorded by
+`publish`, rerun `approve` with the same run, target, ref and original refresh
+parent, plus `--release-tag TAG`. The approved release commit must still be
+the destination's branch head, and the receipt must still be valid.
+After the branch lands, the tag push uses the approved commit as its source
+and an empty lease to require an absent tag.
+
+```sh
+git -C RUN/release.git push --force-with-lease=refs/tags/TAG: public RELEASE_SHA:refs/tags/TAG
+```
 
 Record `coldrelease --build-info` in a fresh install of the candidate and on
 each operator install you verify. For a Git install at a full commit, pip
@@ -890,8 +937,13 @@ lacks the `public-gate/` prefix, resolve its path inside `public-gate/`.
   gate and the visibility change, returns FAIL `published-receipt-mismatch`.
   An extra ref returns FAIL `published-extra-refs`. Do not leave it public.
 - For a tagged first release, pass `--release-tag TAG` every time you run
-  `confirm-public`. The option applies only to first releases. The gate requires
-  that exact lightweight tag at the approved head and rejects every other extra ref.
+  `confirm-public`. The gate requires that exact lightweight tag at the
+  approved head and rejects every other extra ref.
+- For a tagged refresh, `confirm-public` requires the lightweight tag from
+  `approval.json` at the approved head and allows earlier valid tags. You
+  can repeat `--release-tag TAG` to check that the approval names the tag you
+  expect. A missing tag or a tag pointing elsewhere returns FAIL
+  `release-tag-mismatch`.
 - A target that is still private cannot be cloned without credentials and
   returns INCOMPLETE `published-clone-failed`. `--use-git-credentials` is
   refused (`git-credentials-selection`), because the check must read the
