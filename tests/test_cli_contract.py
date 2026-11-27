@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,14 @@ class CLIContractTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual({key: report.get(key) for key in fields}, fields)
         return report
+
+    def test_help_epilog_lists_primary_commands(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exited:
+            rc.main(["--help"])
+        self.assertEqual(exited.exception.code, 0)
+        for command in ("audit", "preflight", "export", "ship"):
+            self.assertRegex(out.getvalue(), rf"(?m)^\s+{command}\s+\S")
 
     def test_status_json_is_versioned(self):
         self.assert_result(self.cli("status", str(self.repo), "--run", "new", "--json"),

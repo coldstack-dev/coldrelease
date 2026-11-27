@@ -159,9 +159,10 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual([f["kind"] for f in scanner.findings], [expected])
 
     def test_github_noreply_emails_only(self):
-        allowed = ('216775752+TayHCode@us' 'ers.noreply.github.com', '1+some-login@users' '.noreply.github.com',
+        allowed = ('123456789+FixtureUser@us' 'ers.noreply.github.com', '1+some-login@users' '.noreply.github.com',
                    'noreply@g' 'ithub.com')
-        blocked = (('pers' + ('on@e' + 'xample.org')), ('logi' + ('n@us' + 'ers.noreply.github.com')), ('1+lo' + ('gin@' + 'github.com')),
+        blocked = (('pers' + ('on@e' + 'xample.org')), ('fixt' + ('ure@us' + 'ers.noreply.example.invalid')),
+                   ('logi' + ('n@us' + 'ers.noreply.github.com')), ('1+lo' + ('gin@' + 'github.com')),
                    ('1+lo' + ('gin@' + 'users.noreply.github.com.evil.org')), ('nore' + ('ply@' + 'github.com.evil.org')),
                    ('othe' + ('r@gi' + 'thub.com')), ('nore' + ('ply+' + ('tag@' + 'github.com'))), ('id+l' + ('ogin' + '@users.noreply.github.com')),
                    ('1+ba' + ('d_lo' + 'gin' + '@users.noreply.github.com')), ('1+-l' + ('ogin' + '@users.noreply.github.com')),
@@ -174,7 +175,7 @@ class AuditTests(unittest.TestCase):
                 scanner.text(f"Author: Testbed <{email}>\n".encode(), "metadata", "commit")
                 self.assertEqual(len([f for f in scanner.findings if f["kind"] == "email"]),
                                  0 if email in allowed else 1)
-        scanner = rc.Scanner(["TayHCode"])
+        scanner = rc.Scanner(["FixtureUser"])
         scanner.text(allowed[0].encode(), "tree", "README.md")
         self.assertTrue(any(f["kind"] == "denylist" for f in scanner.findings))
         self.git("config", "user.email", allowed[0])

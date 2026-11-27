@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import codecs
+import contextlib
 from collections import Counter
 from datetime import datetime, timezone
 import errno
@@ -14,6 +16,7 @@ import hashlib
 import html
 from importlib import metadata
 import io
+import itertools
 import ipaddress
 import inspect
 import json
@@ -82,7 +85,8 @@ SECRET_PATTERNS = {
     "private-key": r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
     "github-token": r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b",
     "aws-key": r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-    "api-key": r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{15,})\b",
+    "api-key": r"(?<![A-Za-z0-9])(?:sk-ant-(?:oat\d{2}-[A-Za-z0-9_+/-]{12,}|[A-Za-z0-9_+/-]{20,})={0,2}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}|xox[baprs]-[A-Za-z0-9-]{15,})(?![A-Za-z0-9])",
+    "claude-oauth-token": r"(?i)(?<![A-Za-z0-9])(?:claude|anthropic)[A-Za-z0-9_-]{0,64}(?:token|key)\\?[\"'\]]{0,2}\s*[:=]\s*\\?[\"']?((?-i:oat\d{2}-[A-Za-z0-9_+/-]{8,}={0,2}))(?![A-Za-z0-9])",
     "jwt": r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
     "credential-url": r"(?:https?|postgres(?:ql)?|mysql|redis)://[^\s/:]+:[^\s/@]+@[^\s]+",
     "assigned-secret": r"(?i)\b(?:password|passwd|api[_-]?key|access[_-]?token|secret[_-]?key|auth[_-]?token)\s*[:=]\s*[\"']?([^\s\"',;\}\]]{8,})",
@@ -359,7 +363,7 @@ def opaque_secret(value: str) -> bool:
 def embedded_token(value: str) -> bool:
     return any(re.search(pattern.replace(r"\b", ""), value)
                for kind, pattern in SECRET_PATTERNS.items()
-               if kind in {"github-token", "aws-key", "api-key", "jwt"})
+               if kind in {"github-token", "aws-key", "api-key", "claude-oauth-token", "jwt"})
 
 
 def markdown_note_reference(match: re.Match, document: Path) -> bool | None:
@@ -783,17 +787,158 @@ def global_credential_helpers() -> list[tuple[str, str]]:
     return [tuple(os.fsdecode(part) for part in entry.split(b"\n", 1)) for entry in result.stdout.split(b"\0") if entry]
 
 
-def git(repo: Path, *args: str, timeout: int | None = None, input: bytes | None = None, credentials: bool = False) -> bytes:
+def git_command(repo: Path, args: tuple[str, ...], credentials: bool = False) -> tuple[list[str], dict[str, str]]:
     environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     environment.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
     options = []
     for index, (key, value) in enumerate(global_credential_helpers() if credentials else []):
         environment["COLDRELEASE_CREDENTIAL_HELPER_%d" % index] = value
         options.append("--config-env=%s=COLDRELEASE_CREDENTIAL_HELPER_%d" % (key, index))
-    result = subprocess.run(["git", *options, "-C", str(repo), *args], capture_output=True, env=environment, timeout=timeout, input=input)
+    return ["git", *options, "-C", str(repo), *args], environment
+
+
+def git(repo: Path, *args: str, timeout: int | None = None, input: bytes | None = None, credentials: bool = False) -> bytes:
+    argv, environment = git_command(repo, args, credentials)
+    result = subprocess.run(argv, capture_output=True, env=environment, timeout=timeout, input=input)
     if result.returncode:
         raise AuditError("git-read-failed")
     return result.stdout
+
+
+def git_stream(repo: Path, *args: str, size: int = 1 << 18):
+    argv, environment = git_command(repo, args)
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment) as process:
+        try:
+            while block := process.stdout.read(size):
+                yield block
+        except BaseException:
+            process.kill()
+            raise
+    if process.returncode:
+        raise AuditError("git-read-failed")
+
+
+HOME_PATH = re.compile(PATTERNS["home-path"])
+HOME_PATH_SAFE_CUT = re.compile(r"(?s:.*)[\s\"'<>]")
+HOME_PATH_OPEN_AT_END = re.compile(
+    r"(?:/(?:h(?:o(?:m(?:e(?:/[^/\s\"'<>]*)?)?)?)?|U(?:s(?:e(?:r(?:s(?:/[^/\s\"'<>]*)?)?)?)?)?)?"
+    r"|[A-Za-z](?::(?:[\\/]+(?:U(?:s(?:e(?:r(?:s(?:[\\/]+[^\\/\s\"'<>]*)?)?)?)?)?)?)?)?)\Z")
+
+
+HOME_PATH_SEGMENT_END = re.compile(r"[/\s\"'<>]")
+HOME_PATH_WINDOWS_SEGMENT_END = re.compile(r"[\\/\s\"'<>]")
+HOME_PATH_SEPARATOR_RUN = re.compile(r"[\\/]{5,}")
+HOME_USER_SPILL = 1 << 16
+NEW_HOME_USER = ("", False, False, None, 0)
+
+
+def spill_home_user(head: str, spill):
+    if len(head) <= HOME_USER_SPILL:
+        return head, spill
+    spill = spill or tempfile.TemporaryFile("w+", encoding="utf-8")
+    try:
+        spill.write(head)
+    except BaseException:
+        spill.close()
+        raise
+    return "", spill
+
+
+def home_user_head(user, piece: str):
+    head, closed, letter, spill, dots = user
+    if "\\" in piece:
+        if spill:
+            spill.close()
+        (head, closed, letter, spill, dots), piece = NEW_HOME_USER, piece[piece.rindex("\\") + 1:]
+    if closed:
+        return head, closed, letter, spill, dots
+    word = re.match(r"[\w.-]*", piece)
+    closed, core = word.end() < len(piece), word.group().rstrip(".")
+    if core:
+        while dots:
+            step = min(dots, HOME_USER_SPILL + 1)
+            head, spill = spill_home_user(head + "." * step, spill)
+            dots -= step
+        head, spill = spill_home_user(head + core, spill)
+        letter = letter or bool(re.search(r"[^\W\d_]", core))
+    return head, closed, letter, spill, dots + len(word.group()) - len(core)
+
+
+def home_user(user) -> str:
+    head, _, letter, spill, _ = user
+    if spill:
+        try:
+            if letter:
+                spill.seek(0)
+                head = spill.read() + head
+        finally:
+            spill.close()
+    return head if letter else ""
+
+
+def short_separator_run(run: re.Match) -> str:
+    run = run.group()
+    return run[:2] + ("/" if "/" in run[2:-2] else "") + run[-2:]
+
+
+def home_path_users(blocks, limit: int = 1 << 18):
+    """Yield (preceding character, user) for each HOME_PATH.finditer match over the whole decoded stream.
+
+    A user with no letter, which can never become a term, is yielded as "". Trailing dots are only counted. A user still open past
+    HOME_USER_SPILL characters is kept in an unlinked temporary file and read back only if it has a letter when it ends.
+
+    Text is cut only where no match can span; a match still open at a cut keeps just its user state.
+    """
+    open_match = None
+    try:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        text, position = "", 0
+        for block in itertools.chain(blocks, [None]):
+            final = block is None
+            text += decoder.decode(b"" if final else block, final)
+            if open_match:
+                preceding, segment_end, user, last = open_match
+                end = segment_end.search(text, position)
+                stop = end.start() if end else len(text)
+                user = home_user_head(user, text[position:stop])
+                last = text[stop - 1] if stop > position else last
+                if not end and not final:
+                    open_match, text, position = (preceding, segment_end, user, last), "", 0
+                    continue
+                yield preceding, home_user(user)
+                open_match, text, position = None, last + text[stop:], 1
+            if final:
+                cut = len(text)
+            else:
+                safe = HOME_PATH_SAFE_CUT.match(text, position)
+                cut = safe.end() if safe else position
+                if len(text) - cut > limit:
+                    still_open = HOME_PATH_OPEN_AT_END.search(text, cut)
+                    cut = still_open.start() if still_open else len(text)
+            resume = position
+            for match in HOME_PATH.finditer(text, position):
+                preceding, found = text[match.start() - 1:match.start()], match.group()
+                if not final and match.end() == len(text):
+                    still_open = HOME_PATH_OPEN_AT_END.search(text, cut)
+                    if still_open and still_open.start() == match.start():
+                        segment_end = HOME_PATH_SEGMENT_END if found[0] == "/" else HOME_PATH_WINDOWS_SEGMENT_END
+                        user = home_user_head(NEW_HOME_USER, re.split(r"[\\/]+", found)[-1])
+                        open_match, text, position = (preceding, segment_end, user, found[-1]), "", 0
+                        break
+                if match.start() >= cut:
+                    break
+                yield preceding, home_user(home_user_head(NEW_HOME_USER, re.split(r"[\\/]+", found)[-1]))
+                resume = match.end()
+            if open_match:
+                continue
+            resume = max(resume, cut)
+            if resume:
+                text, position = text[resume - 1:], 1
+            if len(text) - position > limit:
+                text = text[:position] + HOME_PATH_SEPARATOR_RUN.sub(short_separator_run, text[position:])
+    finally:
+        if open_match and open_match[2][3]:
+            open_match[2][3].close()
 
 
 def git_repository(repo: Path, *args: str) -> bytes:
@@ -831,14 +976,13 @@ def source_identity_terms(repo: Path, public_names: frozenset[str] = frozenset()
             terms.add(name)
         if "@" in email and "noreply" not in email.casefold():
             terms.add(email)
-    patches = git(repo, "log", "--all", "--reflog", "-p", "-m", "--no-ext-diff", "--no-textconv", "--format=").decode("utf-8", "replace")
-    for match in re.finditer(PATTERNS["home-path"], patches):
-        user = re.match(r"[\w.-]*", re.split(r"[\\/]+", match.group())[-1]).group().rstrip(".")
-        folded_user = user.casefold()
-        if folded_user in SANDBOX_HOME_COMPONENTS and re.fullmatch(r"[\w.$})/\\]", patches[match.start() - 1:match.start()]):
-            continue
-        if re.search(r"[^\W\d_]", user) and folded_user not in GENERIC_HOME_USERS:
-            terms.add(user)
+    with contextlib.closing(git_stream(repo, "log", "--all", "--reflog", "-p", "-m", "--no-ext-diff", "--no-textconv", "--format=")) as patches:
+        for preceding, user in home_path_users(patches):
+            folded_user = user.casefold()
+            if folded_user in SANDBOX_HOME_COMPONENTS and re.fullmatch(r"[\w.$})/\\]", preceding):
+                continue
+            if re.search(r"[^\W\d_]", user) and folded_user not in GENERIC_HOME_USERS:
+                terms.add(user)
     export_identity = {value.casefold() for value in EXPORT_IDENTITY}
     return tuple(sorted(term for term in terms if len(term) >= 3 and "�" not in term and term.casefold() not in export_identity))
 
@@ -1328,7 +1472,7 @@ class Scanner:
         matched_legacy = matched_current = False
         reviewable_secret = category == "secrets" and kind in {"entropy", "assigned-secret", "credential-url"} and source_sha256 is not None
         reviewable_appsec = (scope == "export" and category == "application security"
-                             and kind.startswith(("bandit-", "opengrep-", "shellcheck-")) and source_sha256 is not None)
+                             and kind.startswith(("bandit-", "opengrep-", "shellcheck-", "powershell-")) and source_sha256 is not None)
         needs_reason = licence_review or kind == "denylist" or reviewable_secret
         reviewed_by = None
         published_review = None
@@ -1459,7 +1603,7 @@ class Scanner:
                     kind = "tailnet-ip" if address.version == 4 and not address.is_global and not address.is_private else "ipv" + str(address.version)
                     self.add(scope, "personal", kind, path, number, value, object_id=object_id, source_sha256=source_digest)
                 for kind, pattern in SECRET_PATTERNS.items():
-                    if kind == "assigned-secret":
+                    if kind in {"assigned-secret", "claude-oauth-token"}:
                         pattern = "(?i)(?=" + pattern.removeprefix("(?i)") + ")"
                     elif kind == "credential-url":
                         pattern = "(?=(" + pattern + "))"
@@ -3477,7 +3621,7 @@ def coverage_statement(repo: Path, source: Path, manifest: dict, scanner: Scanne
         ("application security", "not run", "no static or dynamic application security testing"),
         ("OCR", "not supported", "text inside images, including images in PDFs, is not read"),
         ("archives", scanned, "zip (docx/xlsx/pptx/jar), tar and gzip members and PDF Flate streams are expanded in memory and scanned; every archive is still listed for human review"),
-        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner, bandit, opengrep and shellcheck run only when selected for workflow export"),
+        ("external scanners", "not run", "gitleaks, trufflehog, osv-scanner, bandit, opengrep, shellcheck and powershell run only when selected for workflow export"),
         ("remote refs and unreachable objects", "not supported", "only local refs and reflogs are scanned"),
     ]
     excluded = {"default": [], "manifest": [], "allowlist": []}
@@ -4121,7 +4265,22 @@ def main(argv: list[str] | None = None, *, source_terms: tuple[str, ...] = (), c
     if argv and not legacy_repo and argv[0] in {"preflight", "plan", "check", "export", "approve", "publish", "ship", "status", "confirm-public", "make-public", "prune", "review", "sanitize", "release", "survey"}:
         from release_workflow import main as workflow_main
         return workflow_main(argv)
-    parser = PrivateParser(argv, description=__doc__, epilog="Commands: audit, scaffold, preflight, plan, check, export, approve, publish, ship, status, confirm-public, make-public, prune, review, sanitize, release, survey. Use COMMAND --help.")
+    epilog = (
+        "Commands (use `coldrelease COMMAND --help` for options):\n"
+        "  audit       Offline worktree scan for secrets, personal data, and root license\n"
+        "  preflight   Audit source tree and full Git history for release readiness\n"
+        "  export      Build a clean one-commit export, run declared tests, and write a receipt\n"
+        "  ship        Push an approved export, record publication, and run the final gate\n"
+        "\n"
+        "Other commands: scaffold, plan, check, approve, publish, status, confirm-public,\n"
+        "make-public, prune, review, sanitize, release, survey."
+    )
+    parser = PrivateParser(
+        argv,
+        description=__doc__,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("repo", type=Path, nargs="?")
     if parser.json_output:
         parser.add_argument("--version", action="store_true")

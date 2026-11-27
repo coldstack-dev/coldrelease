@@ -3405,12 +3405,13 @@
     {"scope": "tree", "kind": "denylist", "path": "tests/test_worktree_scope.py", "fingerprint": "82a3537ff0dbce7e", "classification": "false-positive", "line": 89, "source_sha256": "e15f2f2fd9f59d872a9432fc92a77fb253596f5b7dae8894a9edb33cb15d6294", "reason": "Programming identifier or field used in synthetic test data."},
     {"scope": "history", "kind": "denylist", "path": "tests/test_worktree_scope.py", "fingerprint": "82a3537ff0dbce7e", "classification": "false-positive", "line": 89, "source_sha256": "e15f2f2fd9f59d872a9432fc92a77fb253596f5b7dae8894a9edb33cb15d6294", "reason": "Programming identifier or field used in synthetic test data."},
     {"scope": "tree", "kind": "denylist", "path": "uv.lock", "fingerprint": "82a3537ff0dbce7e", "classification": "false-positive", "line": 6, "source_sha256": "6c23a747a40a57ef6d4a611020d3d978bcfe580b45c69e68b449fb117a595809", "reason": "Required public metadata key."},
-    {"scope": "history", "kind": "denylist", "path": "uv.lock", "fingerprint": "82a3537ff0dbce7e", "classification": "false-positive", "line": 6, "source_sha256": "6c23a747a40a57ef6d4a611020d3d978bcfe580b45c69e68b449fb117a595809", "reason": "Required public metadata key."}
+    {"scope": "history", "kind": "denylist", "path": "uv.lock", "fingerprint": "82a3537ff0dbce7e", "classification": "false-positive", "line": 6, "source_sha256": "6c23a747a40a57ef6d4a611020d3d978bcfe580b45c69e68b449fb117a595809", "reason": "Required public metadata key."},
+    {"scope": "tree", "kind": "export-path-review", "path": "AGENTS.md", "source_sha256": "100c8c9f4e5d985b0ea68f9a19e106865dc66a973bf71cc7f94aac49bc9bc616", "reason": "Reviewed these exact public agent instructions."}
   ],
   "quickstart": [
     {
       "file": "README.md",
-      "line": 47,
+      "line": 52,
       "argv": [
         "python",
         "-m",
@@ -3421,7 +3422,7 @@
     },
     {
       "file": "README.md",
-      "line": 48,
+      "line": 53,
       "argv": [
         "coldrelease",
         "--build-info"
@@ -3429,7 +3430,7 @@
     },
     {
       "file": "README.md",
-      "line": 49,
+      "line": 54,
       "argv": [
         "coldrelease",
         "--help"
@@ -3437,7 +3438,7 @@
     },
     {
       "file": "README.md",
-      "line": 119,
+      "line": 125,
       "argv": [
         "coldrelease",
         "--requirements"

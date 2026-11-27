@@ -27,6 +27,11 @@ Requires Python 3.11+ with its `venv` module and Git. The release workflow also
 needs the external scanners listed by `plan`. The engine uses only the Python
 standard library.
 
+No telemetry. `coldrelease audit` is offline; network access happens only for
+explicit remote commands (`git` `ls-remote`/`clone`/`fetch` and publication `git push`;
+`gh` read-only `api`/`repo list`, `gh repo create --private` on `--create`, and `gh api`
+visibility `PATCH` only on `make-public`), `--verify` installs (`pip`), or online scanners.
+
 ## Quickstart
 
 On Debian or Ubuntu, install the prerequisites as root first. Minimal images can
@@ -39,7 +44,7 @@ apt-get install -y git python3-venv
 ```
 
 Then, as your normal user, install Coldrelease from a clone of this repository
-into a virtual environment:
+into a virtual environment and run an offline audit from any Git worktree root:
 
 ```sh
 python3 -m venv .venv
@@ -47,17 +52,14 @@ python3 -m venv .venv
 python -m pip install .
 coldrelease --build-info
 coldrelease --help
-```
-
-### Try an offline audit
-
-From the root of a Git worktree, run:
-
-```sh
 coldrelease audit .
 ```
 
-See [Offline worktree audit](#offline-worktree-audit) for exit codes and scaffolding.
+`coldrelease audit .` checks tracked and visible untracked working files offline
+(add `--json` for `schema_version: 1` output). Exit codes: `0` (Green) = no
+findings, `1` (Red) = at least one risk found, `2` (Yellow) = incomplete run or
+error. See [Offline worktree audit](#offline-worktree-audit) for scaffolding and
+extra `--denylist` options.
 
 ### Try the release workflow on a demo
 
@@ -109,7 +111,11 @@ DEMO
 Each workflow step prints JSON with `"outcome": "PASS"`. The Git log shows the
 single fresh commit. The printed demo directory contains the run state under
 `home/.local/state/coldrelease/runs/`. The plan's `public-export.txt` lists the
-files selected for export.
+files selected for export. The demo creates `$HOME/.coldlocker/release-denylist.sha256`
+inside its disposable `$HOME`: `~/.coldlocker/` is the owner-policy directory
+outside the repository where Coldrelease reads the pinned denylist SHA-256 and
+push policy (shared with the optional Coldlocker publication guard; Coldlocker
+itself does not need to be installed to create these files).
 
 ### Your own repository
 
@@ -122,8 +128,10 @@ coldrelease --requirements
 Then run the same steps with your repository's path, a new run ID, your own
 denylist and your real target URL. The denylist lists the private names, codenames
 and hosts that must never be published; keep it outside the repository. Only the
-owner says yes or no to a public push, with `"public_push"` in
-`~/.coldlocker/guards.json`, and only the owner places the reference denylist.
+owner says yes or no to a public push via `"public_push"` in
+`~/.coldlocker/guards.json`, and only the owner places the pinned denylist hash
+at `~/.coldlocker/release-denylist.sha256` (the owner-policy directory shared
+with Coldlocker; Coldlocker itself is optional).
 [The workflow guide](docs/coldrelease-workflow.md) explains each step, external
 scanners, [`status`](docs/coldrelease-workflow.md#see-where-a-run-is) and the
 one-command `ship`.
@@ -613,8 +621,8 @@ and are not listed, but tracked files are scanned and exported even when they ma
 (local refs, plus `HEAD` and `reflogs`), and a residual-risk statement. Secrets and
 personal data are `incomplete` while any coverage finding is unresolved.
 The export records external scanner outcomes in `scanners.json`. Bandit findings
-with high severity and high confidence, Opengrep ERROR findings, and ShellCheck
-error and warning findings block approval until you fix them or review the exact
+with high severity and high confidence, Opengrep ERROR findings, ShellCheck
+error and warning findings, and every built-in PowerShell scanner finding block approval until you fix them or review the exact
 finding as a false positive.
 Outside the workflow export, application security is `not run`. OCR is `not supported`.
 With an export, the exit code follows the export outcome; the original repository

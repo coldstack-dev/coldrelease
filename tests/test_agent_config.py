@@ -10,6 +10,11 @@ FAKE = 'synthetic' + 'TestValue' + '0000'
 HEX = '0123456789abcdef' * 2
 SAMPLE = 'abc123' + 'def456'
 BSAMPLE = SAMPLE.encode()
+CLAUDE_OAUTH_ENV = 'CLAUDE_CODE_' + 'OAUTH_TOKEN'
+SK_ANT_OAT01 = 'sk-' + 'ant-' + 'oat' + '01-' + 'Ab12Cd34Ef56' + '_Gh78-Ij90Kl'
+SK_ANT_OAT02 = 'sk-' + 'ant-' + 'oat' + '02-' + 'Ab12Cd34+Ef56' + '/Gh78Ij90=='
+BARE_OAT01 = 'oat' + '01-' + 'synthetic' + 'TokenValue12'
+BARE_OAT02 = 'oat' + '02-' + 'synthetic' + 'TokenValue12'
 
 
 def allow(*rules):
@@ -53,6 +58,11 @@ FAILING = {
     'fence-info-text-close': ('.cursor/rules/safety.mdc', b'```yaml\n``` text\ntoken: Example Testphrase\n```\n'),
     'cursor-rule-unquoted-yaml': ('.cursor/rules/deploy.mdc', b'```yaml\npassword: hunterhunter\n```\n'),
     'nested-project': ('apps/web/.claude/settings.local.json', allow('Bash(DB_PASSWORD=' + SAMPLE + ' make migrate)')),
+    'claude-oauth-sk-ant-oat01': ('.claude/settings.local.json', json.dumps({'env': {CLAUDE_OAUTH_ENV: SK_ANT_OAT01}}, indent=2).encode()),
+    'claude-oauth-sk-ant-oat02': ('.claude/settings.local.json', json.dumps({'env': {CLAUDE_OAUTH_ENV: SK_ANT_OAT02}}, indent=2).encode()),
+    'claude-oauth-bare-oat01': ('.claude/settings.local.json', json.dumps({'env': {CLAUDE_OAUTH_ENV: BARE_OAT01}}, indent=2).encode()),
+    'claude-oauth-bare-oat02': ('.claude/settings.local.json', json.dumps({'env': {CLAUDE_OAUTH_ENV: BARE_OAT02}}, indent=2).encode()),
+    'claude-oauth-allow-rule': ('.claude/settings.local.json', allow('Bash(' + CLAUDE_OAUTH_ENV + '=' + BARE_OAT02 + ' claude:*)')),
 }
 
 PASSING = {
@@ -75,6 +85,7 @@ PASSING = {
     'cursor-rule-capitalized-sentence': ('.cursor/rules/safety.mdc', b'Never print an API token: Revoke it if exposed.\n'),
     'codex-header-reference': ('.codex/config.toml', b'[mcp_servers.api]\nhttp_headers = { Authorization = "Bearer $API_TOKEN" }\n'),
     'placeholder': ('.claude/settings.json', allow('Bash(SERVICE_TOKEN=<your-token> make)')),
+    'claude-oauth-env-ref': ('.claude/settings.local.json', json.dumps({'env': {CLAUDE_OAUTH_ENV: '${' + CLAUDE_OAUTH_ENV + '}'}}, indent=2).encode()),
     'not-agent-config': ('docs/settings.json', allow('Bash(PGPASS' + 'WORD=hunter2hunter2 psql)')),
 }
 
@@ -118,6 +129,11 @@ class AgentConfigTests(unittest.TestCase):
     def test_fixture_source_avoids_raw_gitleaks_literals(self):
         source = Path(__file__).read_text(encoding='utf-8')
         for forbidden in (SAMPLE, 'curl -' + 'u deploy' + ':', '--us' + 'er=deploy' + ':'):
+            self.assertNotIn(forbidden, source)
+
+    def test_claude_oauth_fixtures_avoid_raw_gitleaks_literals(self):
+        source = Path(__file__).read_text(encoding='utf-8')
+        for forbidden in (SK_ANT_OAT01, SK_ANT_OAT02, BARE_OAT01, BARE_OAT02):
             self.assertNotIn(forbidden, source)
 
 

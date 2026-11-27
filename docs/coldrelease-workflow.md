@@ -107,7 +107,8 @@ Source-local URL rewrite rules do not redirect literal approved targets.
 
    `plan` lists the required scanners for the candidate. Every candidate needs
    Gitleaks and TruffleHog. Python source adds Bandit, shell scripts (`.sh`,
-   `.bash`) add ShellCheck, other source adds Opengrep, and dependency manifests
+   `.bash`) add ShellCheck, PowerShell scripts (`.ps1`, `.psm1`) add the
+   built-in PowerShell scanner, other source adds Opengrep, and dependency manifests
    or lockfiles add OSV-Scanner. Add extra scans with `--scanner` on `plan` or
    `release`.
    Install the required binaries separately: gitleaks 8.19.0 or later, trufflehog
@@ -241,6 +242,47 @@ Source-local URL rewrite rules do not redirect literal approved targets.
    `coldrelease review`; `info` and `style` findings are recorded in
    `scanners.json` without blocking. A missing binary, old version, invalid
    report, or scanner error returns INCOMPLETE.
+
+   The PowerShell scanner is built into Coldrelease and needs no external
+   binary. Its lexer removes `#` and `<# #>` comments, ignores the text of
+   single-quoted, double-quoted and here-strings while still scanning `$(...)`
+   subexpressions inside them, strips backtick escapes, and maps typographic
+   quotes and dashes the way PowerShell does. It reads no suppression comments,
+   attributes or settings files. Every finding blocks approval until fixed or
+   reviewed as an exact false positive: `Invoke-Expression`/`iex`, including
+   constant strings such as `'i'+'ex'` or ``"i`ex"``, `[scriptblock]::Create`,
+   `InvokeScript` and `AddScript`, download-and-execute cradles,
+   `cmd`/`powershell`/`pwsh` launched with interpolated input, TLS certificate
+   or protocol bypasses, plaintext secrets, encoded commands, and
+   `-ExecutionPolicy Bypass`/`Unrestricted`. The encoded-command and
+   execution-policy checks also read string literals, because these flags
+   usually travel in process arguments. Any `&` or `.` invocation it cannot
+   resolve is a `powershell-dynamic-invocation` finding: `& (...)`,
+   `& $(...)`, `& "$x"`, `. (...)` and `.InvokeCommand`. `& $var` is clean only
+   when all of these are true:
+   - `$var` has exactly one assignment, a plain `$var = Resolve-Path ...` or
+     `Join-Path ...` (optionally `(...).Path`) statement, and every use comes
+     after it inside the same `{ }` block or a block nested in it;
+   - `$var` is never a parameter or loop variable;
+   - the file never writes variables, aliases or functions indirectly;
+   - the file never shadows `Resolve-Path` or `Join-Path` through a function,
+     an alias, a module import or dot-sourcing, and has no `trap`, which can
+     run before the assignment;
+   - the command is the exact `Resolve-Path` or `Join-Path` token, optionally
+     prefixed with `Microsoft.PowerShell.Management\`, so `Join-Path.exe` does
+     not count.
+
+   Reads such as `Get-Item README.md` keep the exemption. These rules are
+   heuristics, not a proof against every obfuscation, so review dynamic code
+   by hand. Each of these is also a blocking finding:
+   - an unterminated string, comment or here-string;
+   - an unbalanced `()`, `[]` or `{}`;
+   - input that isn't strict UTF-8 or UTF-16 with a byte-order mark, or that
+     contains NUL (`powershell-undecodable`);
+   - a script over 2 MiB (`powershell-too-large`).
+
+   The lexer runs in linear time and stops with `scanner-timeout` when the
+   export timeout runs out.
 
    Versions, executable digests, export commit/tree,
    outcomes, and output digests are retained. Every FAIL or INCOMPLETE entry in

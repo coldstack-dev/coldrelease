@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import locale
@@ -29,15 +31,18 @@ COMMANDS = ("preflight", "plan", "check", "export", "approve", "publish", "ship"
 SCANNER_SCOPES = {"gitleaks": "candidate Git history", "trufflehog": "candidate Git history",
                   "osv-scanner": "candidate dependency inventory", "bandit": "candidate Python source",
                   "opengrep": "candidate JavaScript and TypeScript source",
-                  "shellcheck": "candidate shell source"}
+                  "shellcheck": "candidate shell source", "powershell": "candidate PowerShell source"}
 SCANNERS = tuple(SCANNER_SCOPES)
 SECRET_SCANNERS = ("gitleaks", "trufflehog")
-APPSEC_SCANNERS = {"bandit": "Bandit", "opengrep": "Opengrep", "shellcheck": "ShellCheck"}
+APPSEC_SCANNERS = {"bandit": "Bandit", "opengrep": "Opengrep", "shellcheck": "ShellCheck", "powershell": "PowerShell"}
 OPENGREP_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 SHELLCHECK_SUFFIXES = {".sh", ".bash"}
+POWERSHELL_SUFFIXES = {".ps1", ".psm1"}
+APPSEC_SUFFIXES = {"bandit": {".py"}, "opengrep": OPENGREP_SUFFIXES, "shellcheck": SHELLCHECK_SUFFIXES,
+                   "powershell": POWERSHELL_SUFFIXES}
 OTHER_SOURCE_SUFFIXES = OPENGREP_SUFFIXES | {
     ".c", ".cc", ".cpp", ".cs", ".dart", ".ex", ".exs", ".fs", ".go", ".h", ".hpp", ".java", ".kt",
-    ".kts", ".lua", ".php", ".pl", ".ps1", ".r", ".rb", ".rs", ".scala", ".swift", ".vue",
+    ".kts", ".lua", ".php", ".pl", ".r", ".rb", ".rs", ".scala", ".swift", ".vue",
 }
 PYTHON_LOCKS = ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml")
 MANIFEST_LOCKS = {
@@ -879,6 +884,8 @@ def scanner_requirements(paths):
             required.add("bandit")
         if suffix in SHELLCHECK_SUFFIXES:
             required.add("shellcheck")
+        if suffix in POWERSHELL_SUFFIXES:
+            required.add("powershell")
         if opengrep_source(path):
             required.add("opengrep")
         locks = MANIFEST_LOCKS.get(path.name)
@@ -948,21 +955,25 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
     result = {"name": name, "export_head": export_identity["export_head"], "export_tree": export_identity["export_tree"],
               "outcome": "INCOMPLETE", "version": None}
     try:
-        binary = scanner_binary(name, repo)
+        binary = None if name == "powershell" else scanner_binary(name, repo)
         with tempfile.TemporaryDirectory(prefix="scanner-") as tmp:
             root = Path(tmp).resolve()
             clone = root / "export"
             env = scanner_environment(name, root)
-            code, version = rc.command([binary, "version" if name == "gitleaks" else "--version"], root, env, timeout)
-            require(code == 0 and version.strip(), "scanner-version")
-            lines = version.decode(errors="replace").strip().splitlines()
-            result["version"] = (next((line.strip() for line in lines if line.strip().startswith("version:")), lines[0])
-                                 if name == "shellcheck" else lines[0])
-            if name in MINIMUM_VERSIONS:
-                pattern, minimum = MINIMUM_VERSIONS[name]
-                found = re.fullmatch(pattern, result["version"])
-                require(found and tuple(map(int, found.groups())) >= minimum, "scanner-version")
-            result["binary_sha256"] = rc.sha256(Path(binary).read_bytes())
+            if binary is None:
+                result["version"] = POWERSHELL_SCANNER_VERSION
+                result["binary_sha256"] = rc.sha256(Path(__file__).read_bytes())
+            else:
+                code, version = rc.command([binary, "version" if name == "gitleaks" else "--version"], root, env, timeout)
+                require(code == 0 and version.strip(), "scanner-version")
+                lines = version.decode(errors="replace").strip().splitlines()
+                result["version"] = (next((line.strip() for line in lines if line.strip().startswith("version:")), lines[0])
+                                     if name == "shellcheck" else lines[0])
+                if name in MINIMUM_VERSIONS:
+                    pattern, minimum = MINIMUM_VERSIONS[name]
+                    found = re.fullmatch(pattern, result["version"])
+                    require(found and tuple(map(int, found.groups())) >= minimum, "scanner-version")
+                result["binary_sha256"] = rc.sha256(Path(binary).read_bytes())
             # Clone objects independently, then check out exactly the receipt commit.
             rc.git(root, "clone", "-q", "--no-local", "--no-checkout", str(attempt / "export"), str(clone))
             rc.git(clone, "checkout", "-q", "--detach", export_identity["export_head"])
@@ -982,9 +993,11 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
                 if database:
                     require(Path(database).is_dir(), "scanner-database-missing")
                     env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(Path(database).resolve())
-            shell_files = ([p for p in tracked_export_paths(clone) if Path(p).suffix.lower() in SHELLCHECK_SUFFIXES]
-                           if name == "shellcheck" else ())
-            if name == "shellcheck" and not shell_files:
+            shell_files = ([p for p in tracked_export_paths(clone) if Path(p).suffix.lower() in APPSEC_SUFFIXES[name]]
+                           if name in {"shellcheck", "powershell"} else ())
+            if name == "powershell":
+                code, output = 0, b""
+            elif name == "shellcheck" and not shell_files:
                 code, output = 0, b'{"comments":[]}'
             else:
                 if name == "shellcheck":
@@ -1021,7 +1034,11 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
                     coverage_error = "dependency-lock-unscanned"
             elif name in APPSEC_SCANNERS:
                 appsec = appsec if appsec is not None else rc.Scanner([])
-                if name == "shellcheck":
+                if name == "powershell":
+                    result["findings"] = powershell_findings(clone, appsec, shell_files, monotonic() + timeout)
+                    scanned = shell_files
+                    output_bytes = rc.canonical_json(result["findings"])
+                elif name == "shellcheck":
                     try:
                         data = json.loads(output, object_pairs_hook=rc.unique_json_object)
                     except (ValueError, UnicodeDecodeError) as error:
@@ -1063,8 +1080,7 @@ def scan_export(attempt, name, export_identity, timeout, repo, *, appsec=None, a
             require((finding if reported is None else reported) or code == 0, "scanner-exit-code")
             if not finding and name in APPSEC_SCANNERS:
                 paths = tracked_export_paths(clone)
-                supported = {".py"} if name == "bandit" else SHELLCHECK_SUFFIXES if name == "shellcheck" else OPENGREP_SUFFIXES
-                expected = {p for p in paths if Path(p).suffix.lower() in supported}
+                expected = {p for p in paths if Path(p).suffix.lower() in APPSEC_SUFFIXES[name]}
                 require(name != "opengrep" or all(p in expected or not opengrep_source(Path(p)) for p in paths),
                         "scanner-language-unsupported")
                 covered = {((clone / p).resolve()).relative_to(clone).as_posix() for p in scanned}
@@ -1392,6 +1408,425 @@ def shellcheck_findings(data, clone, scanner, targets):
             identity = rc.canonical_json([rule_id, row["line"], row["column"], row["level"]])
             scanner.add("export", "application security", "shellcheck-" + rule_id.lower(), relative,
                         line=row["line"], value=identity, source_sha256=rc.sha256(path.read_bytes()))
+    return sorted(findings, key=lambda f: (f["path"], f["line"], f["column"], f["rule_id"]))
+
+
+def ps_command(names):
+    return r"(?<![\w$.-])(?:" + names + r")(?:\.exe)?(?![\w.-])"
+
+
+def ps_parameter(name, shortest):
+    return r"(?<![\w-])-(?:" + "|".join(name[:k] for k in range(len(name), shortest - 1, -1)) + r")(?![\w-])"
+
+
+def ps_rule(*patterns):
+    return [(view, re.compile(pattern, re.I | re.S)) for view, pattern in patterns]
+
+
+PS_IEX = ps_command("invoke-expression|iex")
+PS_SCRIPTBLOCK = (r"\[\s*+(?:system\.)?(?:management\.automation\.)?scriptblock\s*+\]\s*+::\s*+create(?!\w)"
+                  r"|\.\s*+(?:invokescript|newscriptblock|addscript)\s*+\(")
+PS_SHELL = ps_command("cmd|powershell|pwsh|bash|sh")
+PS_VARIABLE = r"\$(?!(?:true|false|null)(?!\w))"
+POWERSHELL_SCANNER_VERSION = "coldrelease-powershell 2"
+POWERSHELL_MAX_BYTES = 2 * 1024 * 1024
+POWERSHELL_RULES = {
+    "powershell-invoke-expression": [ps_rule(("code", PS_IEX))],
+    "powershell-dynamic-scriptblock": [ps_rule(("code", PS_SCRIPTBLOCK))],
+    "powershell-dynamic-invocation": [ps_rule(("code", r"\.\s*+invokecommand(?![\w-])"))],
+    "powershell-download-execute": [ps_rule(
+        ("text", ps_command("invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer")
+         + r"|\.\s*+download(?:string|data)|net\.webclient|\.\s*+getstring(?:async)?\s*+\("),
+        ("code", PS_IEX + "|" + PS_SCRIPTBLOCK + r"|\|\s*+(?:&\s*+)?(?:powershell|pwsh)(?:\.exe)?(?![\w-])"))],
+    "powershell-process-injection": [
+        ps_rule(("text", r"^\s*+(?:&\s*+)?['\"]?" + PS_SHELL), ("code", PS_VARIABLE)),
+        ps_rule(("code", ps_command("start-process|saps|start")
+                 + r"|\[\s*+(?:system\.)?diagnostics\.process\s*+\]\s*+::\s*+start(?!\w)"),
+                ("text", PS_SHELL), ("code", PS_VARIABLE)),
+    ],
+    "powershell-tls-bypass": [
+        ps_rule(("code", r"server(?:certificate|certificatecustom)validationcallback\s*+\+?="
+                         r"|dangerousacceptanyservercertificatevalidator|checkcertificaterevocationlist\s*+=\s*+\$false")),
+        ps_rule(("code", ps_parameter("skipcertificatecheck", 5) + r"(?!\s*+:\s*+\$false)")),
+        ps_rule(("text", r"securityprotocoltype\s*+\]\s*+::\s*+(?:ssl2|ssl3|tls|tls11)(?!\w)")),
+        ps_rule(("code", r"securityprotocol(?!type)"),
+                ("text", r"(?<![\w.])['\"]?(?:ssl2|ssl3|tls|tls11|12|48|192|768)(?![\w.])")),
+        ps_rule(("code", ps_parameter("sslprotocol", 2)), ("text", r"(?<![\w.])(?:ssl2|ssl3|tls|tls11)(?![\w.])")),
+    ],
+    "powershell-plaintext-secret": [
+        ps_rule(("code", ps_command("convertto-securestring")), ("code", ps_parameter("asplaintext", 1)),
+                ("code", r"'[^']*+'|\"[^\"$]*+\"")),
+        ps_rule(("code", r"\$(?:\w+:)?\w*(?:password|passwd|pwd|secret|apikey|api_key|token)\s*+=\s*+(?:'[^']+'|\"[^\"$]+\")")),
+        ps_rule(("code", r"(?<![\w-])-(?:password|token|apikey|secret)\s++(?:'[^']+'|\"[^\"$]+\")")),
+    ],
+    "powershell-encoded-command": [
+        ps_rule(("text", ps_parameter("encodedcommand", 6) + "|" + ps_parameter("ec", 2))),
+        ps_rule(("text", ps_parameter("encodedcommand", 1)), ("text", ps_command("powershell|pwsh"))),
+    ],
+    "powershell-execution-policy-bypass": [
+        ps_rule(("text", "(?:" + ps_parameter("executionpolicy", 2) + "|" + ps_parameter("ep", 2)
+                 + r")\s*+(?::\s*+)?['\"]?\s*+(?:bypass|unrestricted)(?![\w-])")),
+        ps_rule(("text", ps_command("set-executionpolicy")), ("text", r"(?<![\w-])(?:bypass|unrestricted)(?![\w-])")),
+    ],
+}
+POWERSHELL_LOOKALIKES = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'",
+                                       "“": '"', "”": '"', "„": '"',
+                                       "–": "-", "—": "-", "―": "-"})
+PS_HERE_OPEN = re.compile(r"@(['\"])[ \t]*+(?=\n)")
+PS_HERE_CLOSE = {"'": re.compile(r"\n[ \t]*+'@"), '"': re.compile(r'\n[ \t]*+"@')}
+PS_SINGLE_BODY = re.compile(r"(?:[^']++|'')*+(?=')")
+PS_CODE_RUN = re.compile(r"[^<#'\"`@()\-]++")
+PS_STRING_RUN = re.compile(r'[^`$"\n]++')
+PS_INTERPOLATION = re.compile(r"[\w{:?^$]")
+PS_NOT_NEWLINE = re.compile(r"[^\n]")
+PS_BRACKET = re.compile(r"[()\[\]{}]")
+PS_CONCAT = re.compile(r"\s*+\+\s*+")
+PS_IEX_NAME = re.compile(r"\s*+(?:microsoft\.powershell\.utility\\)?(?:invoke-expression|iex)(?:\.exe)?\s*+", re.I)
+PS_INVOKE = re.compile(r"(?:(?<![\w$.)\]&])&(?!&)|(?<![\w$)\]}.])\.(?=\s*+[$(\[@\"]))\s*+"
+                       r"(?:\$(?:\{?((?:\w+:)?)(\w++)\}?(?![\w.\[:]))?|[(\[@]|\"[^\"$]*+\$)", re.I)
+PS_WORD = re.compile(r"(\$\{?(?:\w+:)?)?(?<![\w-])(\w++)")
+PS_VARIABLE_USE = re.compile(r"(\]\s*+)?\$\{?((?:\w+:)?)(\w++)\}?(\s*+(?:[-+*/%?]*+=(?!=)|,))?")
+PS_SHADOW_TEXT = re.compile(r"variable|alias|function:|sessionstate", re.I)
+PS_SHADOW_CODE = re.compile(r"(?<![\w$.-])trap(?![\w-])|\.\s*+value\s*+[-+*/%?]*+=(?!=)|(?<![\w-])using\s++module(?![\w-])|(?<![\w$)\]}.])\.\s"
+                            r"|(?<![\w$.-])(?:(?:set|new|clear|copy|rename|move)-item|(?:set|add|clear)-content"
+                            r"|import-module|si|ni|cli|cpi|cp|copy|rni|ren|mi|mv|move|sc|ac|clc|sal|nal|ipal|ipmo)(?![\w-])"
+                            r"|(?<![\w$.-])(?:function|filter)\s++(?:(?:[\w-]+:)?(?:resolve-path|join-path)(?![\w-])|['\"$])",
+                            re.I)
+PS_BLANK = re.compile(r"\s*+")
+PS_DECLARATION = re.compile(r"\s*+(?:\[[^\]]*+\]\s*+)*(?:param|function|filter|workflow|configuration|foreach|for|catch|trap)(?![\w-])", re.I)
+PS_PATH_COMMAND = re.compile(r"\s*+(\(\s*+)?(?:microsoft\.powershell\.management\\)?(?:resolve-path|join-path)(?=[\s();|]|$)",
+                             re.I)
+PS_PATH_TAIL = re.compile(r"\s*+(?:\.\s*+(?:path|providerpath))?\s*+", re.I)
+
+
+def powershell_deadline(deadline):
+    require(monotonic() <= deadline, "scanner-timeout")
+
+
+def powershell_source(raw):
+    try:
+        text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    if "\0" in text:
+        return None
+    return text.replace("\r\n", "\n").replace("\r", "\n").translate(POWERSHELL_LOOKALIKES)
+
+
+def powershell_views(text, deadline):
+    code, plain, drops, literals = [], [], [], []
+    size = index = steps = 0
+    stack = [["code", 0, 0, None, 0]]
+
+    def put(code_part, text_part):
+        nonlocal size
+        code.append(code_part)
+        plain.append(text_part)
+        size += len(code_part)
+
+    def hide(chunk):
+        put(PS_NOT_NEWLINE.sub(" ", chunk), chunk)
+
+    def views(unterminated):
+        return "".join(code), "".join(plain), drops, literals, unterminated
+
+    while index < len(text):
+        steps += 1
+        if steps & 0xFFFF == 0:
+            powershell_deadline(deadline)
+        mode = stack[-1]
+        char, after = text[index], text[index + 1:index + 2]
+        if mode[0] in {"code", "sub"}:
+            token_start = index == 0 or text[index - 1] in " \t\n;|&(){},="
+            run = PS_CODE_RUN.match(text, index)
+            here = PS_HERE_OPEN.match(text, index) if char == "@" else None
+            if run:
+                put(run[0], run[0])
+                index = run.end()
+            elif char == "<" and after == "#":
+                end = text.find("#>", index + 2)
+                if end < 0:
+                    return views(index)
+                blank = PS_NOT_NEWLINE.sub(" ", text[index:end + 2])
+                put(blank, blank)
+                index = end + 2
+            elif char == "#" and token_start or text.startswith("--%", index) and token_start:
+                end = text.find("\n", index)
+                end = len(text) if end < 0 else end
+                chunk = text[index:end] if char == "-" else " " * (end - index)
+                put(chunk, chunk)
+                index = end
+            elif here and here[1] == "'":
+                closing = PS_HERE_CLOSE["'"].search(text, here.end())
+                if closing is None:
+                    return views(index)
+                start = size
+                put(here[0], here[0])
+                hide(text[here.end():closing.start()])
+                put(closing[0], closing[0])
+                literals.append((start, size, text[here.end():closing.start()]))
+                index = closing.end()
+            elif here:
+                stack.append(["here", 0, index, [], size])
+                put(here[0], here[0])
+                index = here.end()
+            elif char == "'":
+                body = PS_SINGLE_BODY.match(text, index + 1)
+                if body is None:
+                    return views(index)
+                start = size
+                put("'", "'")
+                hide(body[0])
+                put("'", "'")
+                literals.append((start, size, body[0].replace("''", "'")))
+                index = body.end() + 1
+            elif char == '"':
+                stack.append(["string", 0, index, [], size])
+                put(char, char)
+                index += 1
+            elif char == "`":
+                if after == "\n":
+                    put("  ", "  ")
+                else:
+                    drops.append(size)
+                    put(after, after)
+                index += 1 + len(after)
+            else:
+                if mode[0] == "sub" and char == "(":
+                    mode[1] += 1
+                elif mode[0] == "sub" and char == ")":
+                    if mode[1] == 0:
+                        stack.pop()
+                    else:
+                        mode[1] -= 1
+                put(char, char)
+                index += 1
+            continue
+        closing = PS_HERE_CLOSE['"'].match(text, index) if mode[0] == "here" else None
+        run = PS_STRING_RUN.match(text, index)
+        if closing:
+            put(closing[0], closing[0])
+            stack.pop()
+            if mode[3] is not None:
+                literals.append((mode[4], size, "".join(mode[3])))
+            index = closing.end()
+        elif run:
+            hide(run[0])
+            if mode[3] is not None:
+                mode[3].append(run[0])
+            index = run.end()
+        elif char == "`":
+            step = 1 if mode[0] == "here" and after == "\n" else 2
+            hide(text[index:index + step])
+            if mode[3] is not None:
+                mode[3].append(text[index + step - 1:index + step])
+            index += step
+        elif char == "$" and after == "(":
+            put("$(", "$(")
+            mode[3] = None
+            stack.append(["sub", 0, index, None, size])
+            index += 2
+        elif char == "$" and PS_INTERPOLATION.match(after):
+            put("$", "$")
+            mode[3] = None
+            index += 1
+        elif mode[0] == "string" and char == '"' and after != '"':
+            put(char, char)
+            stack.pop()
+            if mode[3] is not None:
+                literals.append((mode[4], size, "".join(mode[3])))
+            index += 1
+        else:
+            step = 2 if mode[0] == "string" and char == '"' else 1
+            hide(text[index:index + step])
+            if mode[3] is not None:
+                mode[3].append(char)
+            index += step
+    return views(stack[-1][2] if len(stack) > 1 else None)
+
+
+def powershell_statements(code, deadline):
+    start, depth, tail, ahead, blocks = 0, 0, "", 0, []
+    for index, char in enumerate(code):
+        if index & 0xFFFF == 0:
+            powershell_deadline(deadline)
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth = max(depth - 1, 0)
+        if char in ";{}" or char == "\n" and depth == 0:
+            if char == "\n":
+                if tail.endswith(("|", ",", "=", "+", "(", "&&", "||")):
+                    continue
+                ahead = max(ahead, index + 1)
+                while ahead < len(code) and code[ahead].isspace():
+                    ahead += 1
+                if ahead < len(code) and code[ahead] in "|.":
+                    continue
+            if tail:
+                yield start, index, blocks[-1] if blocks else -1
+            start, tail = index + 1, ""
+            if char == "{":
+                blocks.append(index)
+            elif char == "}" and blocks:
+                blocks.pop()
+        elif not char.isspace():
+            tail = (tail + char)[-2:]
+    if tail:
+        yield start, len(code), blocks[-1] if blocks else -1
+
+
+def powershell_unbalanced(code):
+    opened = []
+    for match in PS_BRACKET.finditer(code):
+        if match[0] in "([{":
+            opened.append(match)
+        elif not opened or opened.pop()[0] != {")": "(", "]": "[", "}": "{"}[match[0]]:
+            return match.start()
+    return opened[0].start() if opened else None
+
+
+def powershell_constant_commands(code, literals):
+    chain_start, value, previous_end = None, [], None
+    for start, end, text in literals:
+        if previous_end is not None and PS_CONCAT.fullmatch(code, previous_end, start):
+            value.append(text)
+        else:
+            if chain_start is not None and PS_IEX_NAME.fullmatch("".join(value)):
+                yield chain_start
+            chain_start, value = start, [text]
+        previous_end = end
+    if chain_start is not None and PS_IEX_NAME.fullmatch("".join(value)):
+        yield chain_start
+
+
+def powershell_path_value(rhs):
+    command = PS_PATH_COMMAND.match(rhs)
+    if not command or "|" in rhs:
+        return False
+    if not command[1]:
+        return True
+    depth = 0
+    for index in range(command.start(1), len(rhs)):
+        depth += (rhs[index] in "([{") - (rhs[index] in ")]}")
+        if depth == 0:
+            return PS_PATH_TAIL.fullmatch(rhs, index + 1) is not None
+    return False
+
+
+def powershell_block_ends(code):
+    ends, opened = {-1: len(code)}, []
+    for match in re.finditer(r"[{}]", code):
+        if match[0] == "{":
+            opened.append(match.start())
+        elif opened:
+            ends[opened.pop()] = match.start()
+    return ends
+
+
+def powershell_path_variables(code, plain, statements, deadline):
+    if PS_SHADOW_TEXT.search(plain) or PS_SHADOW_CODE.search(code):
+        return set()
+    unsafe = {match[2].lower() for match in PS_WORD.finditer(code) if not match[1]}
+    ends = powershell_block_ends(code)
+    shapes, safe, found = {}, {}, -1
+    for count, use in enumerate(PS_VARIABLE_USE.finditer(code)):
+        if count & 0xFFF == 0:
+            powershell_deadline(deadline)
+        name = use[3].lower()
+        if name in unsafe:
+            continue
+        while found + 1 < len(statements) and statements[found + 1][0] <= use.start():
+            found += 1
+        start, end, block = statements[found] if found >= 0 else (0, 0, -1)
+        if found not in shapes:
+            shapes[found] = (PS_DECLARATION.match(code, start, end) is not None, PS_BLANK.match(code, start).end())
+        declaration, first = shapes[found]
+        if use[1] or declaration or not start <= use.start() < end:
+            unsafe.add(name)
+        elif not use[4]:
+            if name not in safe or not safe[name][0] < use.start() < safe[name][1]:
+                unsafe.add(name)
+        elif (name in safe or use[2] or use[4].strip() != "=" or use.start() != first
+              or not powershell_path_value(code[use.end():end])):
+            unsafe.add(name)
+        else:
+            safe[name] = (block, ends.get(block, len(code)))
+    powershell_deadline(deadline)
+    return set(safe) - unsafe
+
+
+def powershell_dynamic_invocations(code, plain, statements, deadline):
+    sites = list(PS_INVOKE.finditer(code))
+    safe = powershell_path_variables(code, plain, statements, deadline) if any(site[2] for site in sites) else set()
+    for site in sites:
+        if site[1] or not site[2] or site[2].lower() not in safe:
+            yield site.start()
+
+
+def powershell_scan(raw, deadline=float("inf")):
+    text = powershell_source(raw)
+    if text is None:
+        return [("powershell-undecodable", 1, 1)]
+    code, plain, drops, literals, unterminated = powershell_views(text, deadline)
+    newlines = [match.start() for match in re.finditer("\n", text)]
+
+    def position(offset):
+        line = bisect_left(newlines, offset)
+        return line + 1, offset - (newlines[line - 1] if line else -1)
+
+    def located(rule_id, view_index):
+        return rule_id, *position(view_index + bisect_right(drops, view_index))
+
+    findings = set()
+    if unterminated is not None:
+        findings.add(("powershell-unterminated", position(unterminated)[0], 1))
+    unbalanced = powershell_unbalanced(code)
+    if unbalanced is not None:
+        findings.add(located("powershell-unbalanced", unbalanced))
+    statements = list(powershell_statements(code, deadline))
+    for start, end, _ in statements:
+        powershell_deadline(deadline)
+        views = {"code": code[start:end], "text": plain[start:end]}
+        for rule_id, alternatives in POWERSHELL_RULES.items():
+            for patterns in alternatives:
+                matches = [pattern.search(views[view]) for view, pattern in patterns]
+                if all(matches):
+                    findings.add(located(rule_id, start + matches[0].start()))
+                    break
+    findings.update(located("powershell-invoke-expression", index)
+                    for index in powershell_constant_commands(code, literals))
+    findings.update(located("powershell-dynamic-invocation", index)
+                    for index in powershell_dynamic_invocations(code, plain, statements, deadline))
+    powershell_deadline(deadline)
+    return sorted(findings, key=lambda f: (f[1], f[2], f[0]))
+
+
+def powershell_read(path, deadline):
+    with path.open("rb") as handle:
+        raw = handle.read(POWERSHELL_MAX_BYTES + 1)
+        if len(raw) <= POWERSHELL_MAX_BYTES:
+            return rc.sha256(raw), powershell_scan(raw, deadline)
+        digest = hashlib.sha256(raw)
+        while chunk := handle.read(1024 * 1024):
+            powershell_deadline(deadline)
+            digest.update(chunk)
+    return digest.hexdigest(), [("powershell-too-large", 1, 1)]
+
+
+def powershell_findings(clone, scanner, targets, deadline):
+    base = clone.resolve()
+    findings = []
+    for relative in targets:
+        powershell_deadline(deadline)
+        path = (base / relative).resolve()
+        require(path.is_relative_to(base) and path.is_file(), "scanner-report")
+        source_sha256, results = powershell_read(path, deadline)
+        for rule_id, line, column in results:
+            findings.append({"rule_id": rule_id, "path": scanner.safe_path(relative), "line": line, "column": column,
+                             "severity": "error"})
+            scanner.add("export", "application security", rule_id, relative, line=line,
+                        value=rc.canonical_json([rule_id, line, column, "error"]), source_sha256=source_sha256)
     return sorted(findings, key=lambda f: (f["path"], f["line"], f["column"], f["rule_id"]))
 
 
@@ -2959,7 +3394,7 @@ def workflow(args, *, discover=True):
             require(result["outcome"] == "PASS", "preflight-not-pass")
             require(not any("\n" in p or "\r" in p for p in paths), "allowlist-path")
             for name in args.scanner:
-                if shutil.which(name):
+                if name != "powershell" and shutil.which(name):
                     require_supported_flags(name, scanner_binary(name, repo), args.timeout)
             if not allowlist.exists():
                 allowlist.write_text("".join(p + "\n" for p in paths))
@@ -3054,7 +3489,7 @@ def workflow(args, *, discover=True):
                         detail=", ".join(f"{scan['name']}: {scan['outcome']}" for scan in results))
                 appsec_results = [result for result in results if result["name"] in appsec]
                 if not appsec_results:
-                    coverage["application security"].update(status="unconfigured", detail="Select Bandit, Opengrep or ShellCheck")
+                    coverage["application security"].update(status="unconfigured", detail="Select Bandit, Opengrep, ShellCheck or PowerShell")
                 else:
                     statuses = {r["name"]: "incomplete" if r["outcome"] == "INCOMPLETE" else r["coverage"] for r in appsec_results}
                     status = next(value for value in ("incomplete", "checked", "not supported") if value in statuses.values())
